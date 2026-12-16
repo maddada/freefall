@@ -257,6 +257,54 @@ pub fn drive(
     send: &mut dyn FnMut(&[Record]) -> usize,
     sleep: &mut dyn FnMut(u64),
 ) -> Result<(), String> {
+    drive_checked(events, screen, layout, held, send, sleep, &mut || Ok(()))
+}
+
+/// How long typing waits after each character (code point) before the next:
+/// Windows apps such as Notepad can merge a burst of VK_PACKET characters
+/// into repeats of the last one, so each goes out on its own. The pacing of
+/// Opensky's Windows typing (saadkamal/opensky, app/input-guard.js, MIT).
+pub const TYPE_PACE_MS: u64 = 15;
+
+/// Typed text one character at a time: every `Unicode` event becomes one
+/// event per code point (a surrogate pair stays together; CRLF is one line
+/// break), with a [`TYPE_PACE_MS`] sleep after each character that has
+/// another event after it. Batches split at sleeps, so each character is its
+/// own SendInput call (drive) or message (background), and
+/// [`drive_checked`] looks at the user and the front window before each one.
+pub fn paced(events: &[PlannedEvent]) -> Vec<PlannedEvent> {
+    let mut out = Vec::new();
+    for (i, e) in events.iter().enumerate() {
+        let PlannedEvent::Unicode { text } = e else {
+            out.push(e.clone());
+            continue;
+        };
+        let text = text.replace("\r\n", "\n");
+        let count = text.chars().count();
+        for (k, ch) in text.chars().enumerate() {
+            out.push(PlannedEvent::Unicode { text: ch.to_string() });
+            if k + 1 < count || i + 1 < events.len() {
+                out.push(PlannedEvent::Sleep { ms: TYPE_PACE_MS });
+            }
+        }
+    }
+    out
+}
+
+/// [`drive`] that calls `check` before every batch after the first (each
+/// batch follows a sleep, so with [`paced`] text before every character but
+/// the first). A failed check lets go of everything the agent holds and
+/// stops the rest: the user took over, pressed Esc, or the window in front
+/// changed.
+pub fn drive_checked(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64),
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), String> {
     let per_event: Vec<Vec<Record>> = events
         .iter()
         .map(|e| records_with(std::slice::from_ref(e), screen, layout))
@@ -267,6 +315,16 @@ pub fn drive(
             sleep(ms);
             i += 1;
             continue;
+        }
+        if i > 0
+            && let Err(why) = check()
+        {
+            let release = release_records(held, screen, layout);
+            held.clear();
+            if !release.is_empty() {
+                send(&release);
+            }
+            return Err(why);
         }
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
@@ -796,6 +854,71 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn typing_is_paced_one_character_at_a_time() {
+        let u = |t: &str| PlannedEvent::Unicode { text: t.into() };
+        let pace = PlannedEvent::Sleep { ms: TYPE_PACE_MS };
+        assert_eq!(
+            paced(&[u("a😀\r\nb")]),
+            vec![
+                u("a"),
+                pace.clone(),
+                u("😀"),
+                pace.clone(),
+                u("\n"),
+                pace.clone(),
+                u("b"),
+            ]
+        );
+        let enter = PlannedEvent::KeyDown { key: "return".into() };
+        assert_eq!(
+            paced(&[u("hi"), enter.clone()]),
+            vec![u("h"), pace.clone(), u("i"), pace.clone(), enter.clone()]
+        );
+        assert_eq!(paced(std::slice::from_ref(&enter)), vec![enter]);
+        // A surrogate pair is one SendInput call: two units, down and up each.
+        let r = records(&[u("😀")], [0, 0, 100, 100]).unwrap();
+        assert_eq!(r.len(), 4);
+    }
+
+    #[test]
+    fn a_failed_check_stops_typing_and_lets_go() {
+        let events = paced(&[
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::Unicode { text: "abc".into() },
+        ]);
+        let mut held = Held::default();
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let mut checks = 0;
+        let r = drive_checked(
+            &events,
+            [0, 0, 100, 100],
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |_| {},
+            &mut || {
+                checks += 1;
+                if checks == 2 { Err("takeover".into()) } else { Ok(()) }
+            },
+        );
+        assert_eq!(r.unwrap_err(), "takeover");
+        // Shift + "a" in the first batch, "b" after the first check, then the release.
+        assert_eq!(sent.len(), 3);
+        assert_eq!(
+            sent[2],
+            vec![Record::Key {
+                vk: 0xA0,
+                scan: 0,
+                flags: KEYEVENTF_KEYUP
+            }]
+        );
+        assert!(held.is_empty());
     }
 
     #[test]

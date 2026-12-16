@@ -61,7 +61,8 @@ One JSON command per line on stdin (`live`, `talk`, `text`, `mode`, `mute`,
 `stop`, `confirm`, `task`, `quit`), one JSON event per line on stdout
 (`status`, `mode`, `live`, `transcript`, `label`, `say`, `task`, `cmd`,
 `confirm`, `confirm_done`, `error`, `level`, `listening`, `muted`,
-`permissions`); the module docs in `linux/src/control.rs` have the shapes. It
+`permissions`); the module docs in `core/src/control.rs` (shared with
+`freefall-windows control`) have the shapes. It
 exits when stdin closes. Live voice: the microphone is `pw-record` and the
 agent's voice `pw-play` (PCM16 24 kHz mono), the microphone open only while
 live is on and unmuted or the talk button is held. Confirmations go to the

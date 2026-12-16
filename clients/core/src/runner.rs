@@ -138,6 +138,26 @@ impl RunHooks {
     }
 }
 
+/// The display a Private-mode session captures: on Windows the one showing
+/// most of the bound instance's topmost window, elsewhere display 1. Chosen
+/// once per session; capture still checks the bound instance on every frame.
+pub fn private_scope_display(
+    platform: Option<&str>,
+    backends: &Backends,
+    target: TargetBinding,
+    name: &str,
+) -> Result<u32, String> {
+    if platform != Some("windows") {
+        return Ok(1);
+    }
+    match backends.capture.displays().as_slice() {
+        [] => Err("no display".into()),
+        [only] => Ok(only.id),
+        displays => private_display(target, displays, &backends.capture.windows())
+            .ok_or_else(|| format!("no visible window of {name:?} on any display")),
+    }
+}
+
 /// Connect, send one request, answer the brain until the task ends or time is up.
 /// A timeout or a task the brain stopped is an error; its lines are dropped
 /// (the binaries use [`run_with_output`], which prints them first).
@@ -169,16 +189,7 @@ pub fn run_with_output(
     cfg.mode = a.mode;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
-        let display = if cfg.platform.as_deref() == Some("windows") {
-            match backends.capture.displays().as_slice() {
-                [] => return Err("no display".into()),
-                [only] => only.id,
-                displays => private_display(hooks.target, displays, &backends.capture.windows())
-                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
-            }
-        } else {
-            1
-        };
+        let display = private_scope_display(cfg.platform.as_deref(), &backends, hooks.target, name)?;
         cfg.scope = CaptureScope::Private {
             display,
             binding: hooks.target,

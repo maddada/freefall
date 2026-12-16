@@ -82,7 +82,8 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
 }
 
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
-    let msgs = background::messages(events)?;
+    let msgs = background::messages(&keys::paced(events))?;
+    let stops = super::monitor::stop_count();
     let mut focus: Option<HWND> = None;
     for m in msgs {
         match m {
@@ -137,7 +138,14 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 };
                 post(h, background::WM_CHAR, unit as usize, 1)?;
             }
-            Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+            Msg::Sleep { ms } => {
+                std::thread::sleep(Duration::from_millis(ms));
+                // Background typing leaves the user's keys alone, so only a
+                // stop (Esc, the app's stop button) cuts it short.
+                if super::monitor::stop_count() != stops {
+                    return Err("stopped: Esc or Stop was pressed".into());
+                }
+            }
         }
     }
     Ok("pid-events")
@@ -243,13 +251,32 @@ impl WinInput {
             )?;
         }
         let (screen, layout) = screen_and_layout();
-        keys::drive(
-            events,
+        // Between two characters (and two batches) the user's own input, a
+        // stop, or another window coming to the front stops the rest, as the
+        // session's takeover does between commands.
+        let (input, stops) = (super::monitor::user_input_count(), super::monitor::stop_count());
+        // SAFETY: a plain read.
+        let front = unsafe { GetForegroundWindow() };
+        keys::drive_checked(
+            &keys::paced(events),
             screen,
             &layout_fn(layout),
             &mut self.held,
             &mut send,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+            &mut || {
+                if super::monitor::stop_count() != stops {
+                    return Err("stopped: Esc or Stop was pressed".into());
+                }
+                if super::monitor::user_input_count() != input {
+                    return Err("takeover: you used the keyboard or mouse, so Freefall paused".into());
+                }
+                // SAFETY: a plain read.
+                if unsafe { GetForegroundWindow() } != front {
+                    return Err("off_target_window: the window in front changed, so Freefall paused".into());
+                }
+                Ok(())
+            },
         )?;
         Ok("hid-events")
     }

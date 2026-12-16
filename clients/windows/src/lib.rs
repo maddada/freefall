@@ -21,6 +21,7 @@
 //! (checked from a Mac with `make check-windows`).
 
 pub mod background;
+pub mod control;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -54,6 +55,9 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("control") {
+        return control::main(&args[1..]);
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

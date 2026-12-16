@@ -175,12 +175,16 @@ pub fn control_factory() -> control::BackendFactory {
     Box::new(|mode, private| {
         let real = real_backends(mode, private, StopBy::App)?;
         let monitor = real.monitor.ok_or("no way to stop the agent")?;
-        Ok((real.backends, real.target, real.stop, monitor))
+        let stop = real.stop;
+        Ok(control::SessionParts {
+            backends: real.backends,
+            target: real.target,
+            stop: Box::new(move || {
+                let _ = stop.send(monitor::Signal::Stop);
+            }),
+            monitor: user_monitor(monitor),
+        })
     })
-}
-
-pub fn runner_exit(result: Result<(), String>) -> i32 {
-    runner::exit_code(result)
 }
 
 #[cfg(target_os = "linux")]

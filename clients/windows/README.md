@@ -32,6 +32,47 @@ session:
 $env:CARGO_TARGET_DIR = "C:\ft"
 ```
 
+## `control`: a long session an app drives
+
+```
+freefall-windows control [--brain URL] [--mode dry-run|guide|background|drive] [--drive-consent]
+                         [--target-app NAME] [--live-provider SPEC] [--start live|ask] [--fake]
+```
+
+The same mode as `freefall-linux control` (the commands, events and their
+shapes are in `../core/src/control.rs`): one JSON command per line on stdin,
+one JSON event per line on stdout, and it exits when stdin closes. Ghostex
+uses it for its Freefall extension on Windows.
+
+- **Drive** needs `--drive-consent`, given in the app that starts it (the
+  headless `freefall-windows` still refuses drive). Without it, drive is
+  background.
+- **Background** acts inside one app, so it needs `--target-app` (the
+  executable name, e.g. `notepad`); without one every step fails with
+  `no_target_app`.
+- **Live voice:** the default microphone and speaker through WASAPI shared
+  mode, Windows converting to and from the brain's PCM16 24 kHz mono
+  (`AUTOCONVERTPCM`). The microphone is open only while live is on and not
+  muted, or while the talk button is held; Windows' microphone privacy
+  switch for desktop apps shows as a `microphone` error when it opens.
+- **Confirmations** go to the app. Answering there brings the app to the
+  front, so the window that was in front when the question came is put back
+  (`SetForegroundWindow`, attaching to the foreground thread's input when
+  Windows refuses) before an allowed step runs.
+- **Stop:** the app's `stop` stops everything at once, as Esc twice does.
+
+### Paced typing
+
+Typed text goes out one character (code point) at a time with 15 ms after
+each, in drive and in background mode (`keys::paced`): apps such as Notepad
+can merge a burst of `VK_PACKET` characters into repeats of the last one.
+Before every character after the first, drive mode checks that the user has
+not touched the keyboard or mouse, pressed Esc or Stop, and that the window
+in front is the one typing started in; any of these lets go of held keys and
+stops the rest of the step. Background mode leaves the user's keys alone, so
+only Esc or Stop cuts it short. The pacing follows Opensky's Windows typing
+(saadkamal/opensky, `app/input-guard.js`, MIT).
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |
@@ -91,6 +132,15 @@ UI Automation, and checks that the fixture saw the press, the secret never
 appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
+
+## What has run on real Windows
+
+Windows 11 (26300), one monitor, from this fork: `control` in dry-run
+against the brain with the scripted model (`clients/scripts/fake_brain.py`),
+with the real backends: full-screen capture, the hooks, push to talk through
+the WASAPI microphone, and the speaker (an ignored test that plays silence,
+`cargo test -p freefall-windows -- --ignored`). Drive and background on a
+real desktop have not run from this fork yet.
 
 ## What has never run on real Windows
 

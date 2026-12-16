@@ -3,12 +3,12 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -28,7 +28,36 @@ fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
+/// Counts the user's own input (not the agent's tagged input) and the stops
+/// (Esc, the app's stop button), so input that runs one character at a time
+/// can see between two characters that the user took over or stopped it.
+static USER_INPUT: AtomicU64 = AtomicU64::new(0);
+static STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// How many user events the hooks have seen so far.
+pub fn user_input_count() -> u64 {
+    USER_INPUT.load(Ordering::SeqCst)
+}
+
+/// How many stops (Esc presses, the app's stop) there have been so far.
+pub fn stop_count() -> u64 {
+    STOPS.load(Ordering::SeqCst)
+}
+
+/// The app's stop button (`control`).
+pub fn note_stop() {
+    STOPS.fetch_add(1, Ordering::SeqCst);
+}
+
 fn forward(e: Option<UserEvent>) {
+    if let Some(e) = e
+        && e.tag != freefall_client_core::safety::EVENT_TAG
+    {
+        USER_INPUT.fetch_add(1, Ordering::SeqCst);
+        if e.kind == (UserEventKind::KeyDown { escape: true }) {
+            STOPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()
         && let Some(tx) = guard.as_ref()

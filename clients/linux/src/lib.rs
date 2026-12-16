@@ -12,6 +12,10 @@
 //!   screen, window source for Private mode) with frames from PipeWire
 //!   (`pipewire` feature); drive-mode input through the RemoteDesktop portal;
 //!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
+//! - wlroots-style Wayland compositors such as Hyprland and sway ([`wlr`]):
+//!   full screen through wlr-screencopy, with no portal dialog, used whenever
+//!   the compositor offers it (`FREEFALL_WAYLAND_CAPTURE=portal` keeps the
+//!   portal). Private mode stays on the portal there.
 //! - Accessibility on both ([`atspi`], [`ax`], [`atspi_dbus`]): AT-SPI over
 //!   D-Bus, only the target's own connections (pid plus start time), checked
 //!   again for every bus name met while walking. Background mode acts through
@@ -45,6 +49,8 @@ pub mod atspi_dbus;
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
+#[cfg(target_os = "linux")]
+pub mod wlr;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
@@ -214,6 +220,31 @@ mod linux {
                     monitor,
                 })
             }
+            DisplayServer::Wayland if private.is_none() && wlr_capture_wanted() => {
+                let sc = wlr::Screencopy::connect()?;
+                let input: Box<dyn Input> = if mode == Mode::Drive {
+                    return Err("drive mode on this compositor is not built yet".into());
+                } else {
+                    Box::new(input::ElementsOnly)
+                };
+                // Dry-run and guide post nothing and need no stop shortcut, so
+                // they leave the user's compositor bindings alone.
+                let monitor = if mode.posts_nothing() {
+                    None
+                } else {
+                    portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor)
+                };
+                Ok(Real {
+                    backends: Backends {
+                        capture: Box::new(wlr::WlrCapture::new(sc)),
+                        ax: ax_backend(atspi),
+                        input,
+                        probe: Box::new(ProcProbe),
+                    },
+                    target: None,
+                    monitor,
+                })
+            }
             DisplayServer::Wayland => {
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve(name, &target::merge(atspi_candidates(a, &probe)))?),
@@ -242,6 +273,11 @@ mod linux {
                 })
             }
         }
+    }
+
+    /// Screencopy on compositors that have it, unless the portal is asked for.
+    fn wlr_capture_wanted() -> bool {
+        std::env::var("FREEFALL_WAYLAND_CAPTURE").ok().as_deref() != Some("portal") && wlr::available()
     }
 
     fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {

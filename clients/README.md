@@ -66,6 +66,11 @@ exits when stdin closes. Live voice: the microphone is `pw-record` and the
 agent's voice `pw-play` (PCM16 24 kHz mono), the microphone open only while
 live is on and unmuted or the talk button is held. Confirmations go to the
 app, which shows them; no answer within the countdown (at most 10 s) is a no.
+Answering in the app moves keyboard focus to it, so the window that had focus
+when the question came is focused again (`hyprctl` on Hyprland, `swaymsg` on
+sway) before an allowed step runs. Typing uses a US keymap of its own plus
+spare keycodes for other characters, so XWayland apps that keep the keymap
+they started with read the right text.
 The app's `stop` stops everything at once, as Esc twice does, so this mode
 binds no stop shortcut on Wayland. Drive mode needs `--drive-consent`, given
 in the app. Ghostex uses this mode for its Freefall extension.
@@ -96,7 +101,9 @@ What has run where:
   and keyboard landed in a terminal there, a confirmation was answered from
   stdin, live voice and push to talk carried audio to the brain (a test
   stand-in for `pw-record`), and `stop` ended the task and the next request
-  ran.
+  ran. Ghostex's panel on that sway (an XWayland app) answered a
+  confirmation with Allow, focus went back to the terminal and the typing
+  and Enter ran there.
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 

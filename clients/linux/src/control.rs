@@ -308,6 +308,8 @@ struct Live {
     lines: HashMap<String, String>,
     results_seen: usize,
     last_frame: Option<Instant>,
+    /// The last capture error shown, so a failing screen is reported once.
+    capture_error: Option<String>,
     /// Confirmations shown to the user, with when they turn into a no.
     confirms: HashMap<String, Instant>,
 }
@@ -460,6 +462,7 @@ impl State {
                 lines: HashMap::new(),
                 results_seen: 0,
                 last_frame: None,
+                capture_error: None,
                 confirms: HashMap::new(),
             },
             created.provider.unwrap_or_default(),
@@ -488,9 +491,15 @@ impl State {
         }
         if l.last_frame.is_none_or(|t| t.elapsed() >= period) {
             l.last_frame = Some(Instant::now());
-            if let Err(e) = l.client.capture_once() {
-                emit(json!({ "ev": "error", "code": "capture", "message": e }));
-                l.last_frame = Some(Instant::now() + Duration::from_secs(5));
+            match l.client.capture_once() {
+                Ok(_) => l.capture_error = None,
+                Err(e) => {
+                    if l.capture_error.as_deref() != Some(e.as_str()) {
+                        emit(json!({ "ev": "error", "code": "capture", "message": e }));
+                        l.capture_error = Some(e);
+                    }
+                    l.last_frame = Some(Instant::now() + Duration::from_secs(5));
+                }
             }
         }
         let event = match l.client.pump(Duration::from_millis(30)) {

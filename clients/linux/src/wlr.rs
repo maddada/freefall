@@ -93,6 +93,9 @@ pub fn shm_format(format: u32) -> Option<PixelFormat> {
     match format {
         0 | 1 => Some(PixelFormat::BGRX),                     // ARGB8888, XRGB8888
         0x3432_4241 | 0x3432_4258 => Some(PixelFormat::RGBX), // ABGR8888, XBGR8888
+        // 24-bit formats, which wlroots offers with its GLES2 renderer.
+        0x3432_4752 => Some(PixelFormat { bits_per_pixel: 24, ..PixelFormat::BGRX }), // RGB888: B, G, R
+        0x3432_4742 => Some(PixelFormat { bits_per_pixel: 24, ..PixelFormat::RGBX }), // BGR888: R, G, B
         _ => None,
     }
 }
@@ -101,6 +104,8 @@ pub fn shm_format(format: u32) -> Option<PixelFormat> {
 struct CopyState {
     /// format, width, height, stride of the shm buffer the compositor offers.
     offer: Option<(u32, u32, u32, u32)>,
+    /// Every wl_shm format offered, for the error when none is readable.
+    offered: Vec<u32>,
     /// screencopy v3 sends buffer_done after every offer.
     offers_done: bool,
     y_invert: bool,
@@ -205,6 +210,7 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for State {
                     WEnum::Value(f) => f.into(),
                     WEnum::Unknown(raw) => raw,
                 };
+                c.offered.push(format);
                 // Keep the first offer the client can read.
                 if c.offer.is_none() && shm_format(format).is_some() {
                     c.offer = Some((format, width, height, stride));
@@ -363,7 +369,11 @@ impl Screencopy {
             }
             if self.manager_version >= 3 && c.offers_done {
                 frame.destroy();
-                return Err("the compositor offered no readable buffer format".into());
+                let offered: Vec<String> = c.offered.iter().map(|f| format!("{f:#x}")).collect();
+                return Err(format!(
+                    "the compositor offered no readable buffer format ({})",
+                    offered.join(", ")
+                ));
             }
         }
         let (format, width, height, stride) = self.state.copy.offer.ok_or("no buffer offer")?;
@@ -542,6 +552,11 @@ mod tests {
         assert_eq!(shm_format(1), Some(PixelFormat::BGRX));
         assert_eq!(shm_format(0x3432_4258), Some(PixelFormat::RGBX));
         assert_eq!(shm_format(0x3033_5258), None);
+        // BGR888 is the bytes R, G, B; RGB888 the bytes B, G, R.
+        let bgr888 = shm_format(0x3432_4742).unwrap();
+        assert_eq!(pixels::to_rgb(&[10, 20, 30], 1, 1, 3, bgr888).unwrap(), vec![10, 20, 30]);
+        let rgb888 = shm_format(0x3432_4752).unwrap();
+        assert_eq!(pixels::to_rgb(&[30, 20, 10], 1, 1, 3, rgb888).unwrap(), vec![10, 20, 30]);
         let mut rgb = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
         flip_rows(&mut rgb, 3);
         assert_eq!(rgb, vec![3, 3, 3, 2, 2, 2, 1, 1, 1]);

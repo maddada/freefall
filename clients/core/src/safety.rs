@@ -132,6 +132,9 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// An app asks the user: requests wait in [`crate::Client::take_confirms`]
+    /// and the app answers with [`crate::Client::confirm_reply`].
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

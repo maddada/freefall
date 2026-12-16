@@ -21,6 +21,7 @@ pipewire = ["dep:pipewire"]
 freefall-client-core.workspace = true
 # Pure Rust JPEG encoder (no C library), used on every OS so it is tested on macOS.
 jpeg-encoder = "=0.6.1"
+serde_json.workspace = true
 
 # Every dependency is pinned exactly; Cargo.lock fixes the transitive ones.
 [target.'cfg(target_os = "linux")'.dependencies]

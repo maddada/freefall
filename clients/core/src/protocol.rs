@@ -89,7 +89,8 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
+/// Capabilities this skeleton declares. Live voice needs none: `live.start`
+/// turns it on and voice comes back as `voice_out` media frames.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -408,6 +409,11 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    /// `live.state`, `live.transcript` or `live.activity`, with its data.
+    Live {
+        kind: String,
+        data: Value,
+    },
     Other(String),
 }
 
@@ -436,6 +442,10 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE | ev::LIVE_TRANSCRIPT | ev::LIVE_ACTIVITY => BrainEvent::Live {
+                kind: env.kind.clone(),
+                data: env.data.clone(),
+            },
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

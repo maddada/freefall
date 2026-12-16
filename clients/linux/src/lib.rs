@@ -15,7 +15,8 @@
 //! - wlroots-style Wayland compositors such as Hyprland and sway ([`wlr`]):
 //!   full screen through wlr-screencopy, with no portal dialog, used whenever
 //!   the compositor offers it (`FREEFALL_WAYLAND_CAPTURE=portal` keeps the
-//!   portal). Private mode stays on the portal there.
+//!   portal). Private mode stays on the portal there. Drive mode posts with
+//!   the virtual pointer and keyboard ([`wlr_input`]).
 //! - Accessibility on both ([`atspi`], [`ax`], [`atspi_dbus`]): AT-SPI over
 //!   D-Bus, only the target's own connections (pid plus start time), checked
 //!   again for every bus name met while walking. Background mode acts through
@@ -33,6 +34,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod control;
 pub mod display;
 pub mod input;
 pub mod keysyms;
@@ -51,6 +53,8 @@ pub mod portal_dbus;
 pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod wlr;
+#[cfg(target_os = "linux")]
+pub mod wlr_input;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
@@ -84,6 +88,17 @@ pub struct Real {
     pub backends: Backends,
     pub target: Option<TargetBinding>,
     pub monitor: Option<ChannelMonitor>,
+    /// Sends to the monitor: an app's stop button (`control`).
+    pub stop: std::sync::mpsc::Sender<monitor::Signal>,
+}
+
+/// Who stops the agent: the OS (Esc twice on X11, the GlobalShortcuts stop
+/// shortcut on Wayland), or also an app's stop button (`control`), which
+/// then is the stop on Wayland and binds no shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopBy {
+    Os,
+    App,
 }
 
 /// Acting modes need a way for the user to stop the agent.
@@ -100,7 +115,7 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
-    let real = real_backends(a.mode, a.private.as_deref())?;
+    let real = real_backends(a.mode, a.private.as_deref(), StopBy::Os)?;
     let monitor = require_monitor(a.mode, real.monitor)?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -120,6 +135,9 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("control") {
+        return control::main(&args[1..]);
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -139,16 +157,29 @@ pub fn main() -> i32 {
 }
 
 /// The Linux backends for this session.
-pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+pub fn real_backends(mode: Mode, private: Option<&str>, stop: StopBy) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, stop)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = (mode, private, stop);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
+}
+
+/// `control`'s real backends: the app's stop button always stops the agent.
+pub fn control_factory() -> control::BackendFactory {
+    Box::new(|mode, private| {
+        let real = real_backends(mode, private, StopBy::App)?;
+        let monitor = real.monitor.ok_or("no way to stop the agent")?;
+        Ok((real.backends, real.target, real.stop, monitor))
+    })
+}
+
+pub fn runner_exit(result: Result<(), String>) -> i32 {
+    runner::exit_code(result)
 }
 
 #[cfg(target_os = "linux")]
@@ -177,10 +208,12 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    pub fn build(mode: Mode, private: Option<&str>, stop_by: StopBy) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (monitor, tx) = ChannelMonitor::new();
+        let stop = tx.clone();
+        let app_stops = stop_by == StopBy::App;
         // AT-SPI only in Private mode: full screen reads no app's tree, so it
         // neither connects to the accessibility bus nor turns it on.
         let mut atspi = match private {
@@ -208,7 +241,8 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                let monitor = x11::start_monitor(tx).ok().map(|_| monitor);
+                let watching = x11::start_monitor(tx).is_ok();
+                let monitor = (watching || app_stops).then_some(monitor);
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
@@ -218,18 +252,21 @@ mod linux {
                     },
                     target,
                     monitor,
+                    stop: stop.clone(),
                 })
             }
             DisplayServer::Wayland if private.is_none() && wlr_capture_wanted() => {
                 let sc = wlr::Screencopy::connect()?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    return Err("drive mode on this compositor is not built yet".into());
+                    Box::new(wlr_input::VirtualInput::connect(layout_box(&sc.outputs()))?)
                 } else {
                     Box::new(input::ElementsOnly)
                 };
                 // Dry-run and guide post nothing and need no stop shortcut, so
                 // they leave the user's compositor bindings alone.
-                let monitor = if mode.posts_nothing() {
+                let monitor = if app_stops {
+                    Some(monitor)
+                } else if mode.posts_nothing() {
                     None
                 } else {
                     portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor)
@@ -243,6 +280,7 @@ mod linux {
                     },
                     target: None,
                     monitor,
+                    stop: stop.clone(),
                 })
             }
             DisplayServer::Wayland => {
@@ -260,7 +298,11 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 // No bound stop shortcut means no monitor: acting modes are refused.
-                let monitor = portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor);
+                let monitor = if app_stops {
+                    Some(monitor)
+                } else {
+                    portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor)
+                };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
@@ -270,9 +312,20 @@ mod linux {
                     },
                     target,
                     monitor,
+                    stop: stop.clone(),
                 })
             }
         }
+    }
+
+    /// The bounding box of every output, in points (absolute pointer motion
+    /// is relative to it).
+    fn layout_box(outputs: &[wlr::Output]) -> [f64; 4] {
+        let x0 = outputs.iter().map(|o| o.logical[0]).min().unwrap_or(0);
+        let y0 = outputs.iter().map(|o| o.logical[1]).min().unwrap_or(0);
+        let x1 = outputs.iter().map(|o| o.logical[0] + o.logical[2]).max().unwrap_or(1);
+        let y1 = outputs.iter().map(|o| o.logical[1] + o.logical[3]).max().unwrap_or(1);
+        [x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64]
     }
 
     /// Screencopy on compositors that have it, unless the portal is asked for.
@@ -337,7 +390,12 @@ mod tests {
         assert_eq!(events.len(), 2, "a stop reaches the session as Esc twice");
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
-        assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
+        assert!(
+            real_backends(Mode::DryRun, None, StopBy::Os)
+                .err()
+                .unwrap()
+                .contains("Linux only")
+        );
     }
 
     #[test]

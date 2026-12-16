@@ -82,6 +82,11 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Agent voice (PCM16 24 kHz mono) not played yet, oldest first.
+    voice: VecDeque<Vec<u8>>,
+    audio_seq: u32,
+    /// Confirmations waiting for the app's user (ConfirmPolicy::Ask).
+    confirms: Vec<ConfirmRequest>,
 }
 
 impl<T: Transport> Client<T> {
@@ -110,6 +115,9 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            voice: VecDeque::new(),
+            audio_seq: 0,
+            confirms: Vec::new(),
         }
     }
 
@@ -180,6 +188,78 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// One chunk of microphone audio, PCM16 24 kHz mono: streamed to the live
+    /// model while live is on, otherwise kept by the brain until
+    /// [`Client::end_audio`] (push to talk).
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("audio must be whole PCM16 samples".into());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm);
+        self.t.send_binary(frame)
+    }
+
+    /// The push-to-talk utterance ended: the brain transcribes what it got.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Turn live (the realtime voice model) on. `provider` is the brain's
+    /// provider spec (None: its default); `speak` asks for the agent's voice.
+    pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let mut data = json!({ "speak": speak });
+        if let Some(p) = provider.filter(|p| !p.trim().is_empty()) {
+            data["provider"] = json!(p);
+        }
+        self.send(ev::LIVE_START, &data)
+    }
+
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.voice.clear();
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// `task.activate`, `task.dismiss` or `task.finish` for one task.
+    pub fn task_action(&mut self, kind: &str, task_id: &Value) -> Result<(), String> {
+        if ![ev::TASK_ACTIVATE, ev::TASK_DISMISS, ev::TASK_FINISH].contains(&kind) {
+            return Err(format!("not a task action: {kind}"));
+        }
+        self.send(kind, &json!({ "task_id": task_id }))
+    }
+
+    /// Confirmations that arrived since the last call, for the app to show.
+    pub fn take_confirms(&mut self) -> Vec<ConfirmRequest> {
+        std::mem::take(&mut self.confirms)
+    }
+
+    /// The app user's answer to a confirmation. A stopped session never approves.
+    pub fn confirm_reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        let approved = approved && !self.stopped;
+        self.log.push(format!("confirm {approved:?} by the user"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// The user asks again after a stop: commands run again.
+    pub fn resume(&mut self) {
+        self.stopped = false;
+    }
+
+    /// Agent voice received since the last call, in order. A stop drops what
+    /// was not played.
+    pub fn take_voice(&mut self) -> Vec<Vec<u8>> {
+        if self.stopped {
+            self.voice.clear();
+        }
+        self.voice.drain(..).collect()
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -288,7 +368,14 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame)
+                    && !self.stopped
+                {
+                    self.voice.push_back(pcm.to_vec());
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -315,6 +402,9 @@ impl<T: Transport> Client<T> {
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
+            }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask => {
+                self.confirms.push(r.clone());
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -350,7 +440,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::Live { .. } | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

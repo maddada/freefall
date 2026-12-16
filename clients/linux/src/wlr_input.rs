@@ -49,7 +49,7 @@ pub fn modifier_mask(keysym: u32) -> Option<u32> {
     match keysym {
         0xffe1 | 0xffe2 => Some(SHIFT),
         0xffe3 | 0xffe4 => Some(CONTROL),
-        0xffe9 | 0xffea | 0xffe7 | 0xffe8 => Some(MOD1),
+        0xffe7..=0xffea => Some(MOD1), // Meta_L, Meta_R, Alt_L, Alt_R
         0xffeb | 0xffec => Some(MOD4),
         _ => None,
     }

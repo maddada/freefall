@@ -12,6 +12,15 @@ from freefall.clock import SessionClock
 from freefall.commands import parse_line
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 RETINA = Mapping(shot_w=1280, shot_h=831, origin_x=0, origin_y=0, width_pt=1512, height_pt=982)
 
@@ -57,7 +66,7 @@ def test_parse_combo_plus_and_safety():
     assert parse_combo("plus") == ["+"]
     assert parse_combo("cmd++") == ["cmd", "+"]
     assert parse_combo("cmd+plus") == ["cmd", "+"]
-    gate = SafetyGate(decider=None)
+    gate = SafetyGate(decider=None, platform="macos")
     assert asyncio.run(gate.check(parse_line("press cmd++"))).action == "allow"
     assert asyncio.run(gate.check(parse_line("press cmd+plus"))).action == "allow"
 
@@ -303,7 +312,9 @@ def test_input_monitor_logic():
     ks = KillSwitch()
     seen = []
     killed = []
-    mon = UserInputMonitor(ks, on_user_input=seen.append, on_kill=lambda: killed.append(1))
+    mon = UserInputMonitor(
+        ks, on_user_input=lambda kind, keycode, at: seen.append(kind), on_kill=lambda: killed.append(1)
+    )
     mon.handle("mouse_move", None, tagged=True, now=0.0)  # our own event: ignored
     assert seen == []
     mon.handle("mouse_down", None, tagged=False, now=0.1)

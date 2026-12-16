@@ -461,7 +461,8 @@ class Bench:
                 r.notes.append(f"freefall exited early with code {proc.returncode}")
             try:
                 proc.terminate()
-                await asyncio.wait_for(proc.wait(), 5)
+                async with asyncio.timeout(5):
+                    await proc.wait()
             except ProcessLookupError:
                 pass  # already gone; reported above
             except TimeoutError:

@@ -87,6 +87,13 @@ VERB_ALIASES = {
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
+# Mouse drawing in one turn, enforced by the brain where lines run (not only
+# said in the prompt): at most this many strokes (a `drag` line, or a `hold
+# mouse` ... `release mouse` path), and at most this many `move` points while
+# the button is held. Past either, the rest of the turn is skipped (a release
+# that lets go of a held button still runs) and the model goes on next turn.
+MAX_STROKES_PER_TURN = 6
+MAX_STROKE_POINTS = 40
 # Rectangles of the screenshot: X Y W H.
 RECT_VERBS = {"inspect", "highlight", "copy"}
 # Guide mode shows, it never acts: `point X Y` (point_at), `point #N`

@@ -43,7 +43,7 @@ MAC_SPLITS = [
     # split across other actions
     ["hold cmd", "wait 100", "press delete"],
     ["hold cmd", "move 10 10", "hold mouse", "press delete"],
-    ["hold cmd", "press q", "press delete"],
+    ["hold cmd", "press t", "press delete"],
     ["hold cmd", "hold shift", "release shift", "press delete"],
     ["hold cmd", "move 10 10", "hold mouse", "release mouse", "press delete"],
 ]
@@ -210,6 +210,6 @@ def test_confirmations_off_allows_and_names_the_shortcut(monkeypatch, platform, 
     assert verdicts[-1].reason == f"{named} (confirmations off)"
 
 
-@pytest.mark.parametrize("lines", [["hold cmd", "press q"], ["hold shift", "press delete"], ["hold cmd", "hold up"]])
+@pytest.mark.parametrize("lines", [["hold cmd", "press t"], ["hold shift", "press delete"], ["hold cmd", "hold up"]])
 def test_held_keys_that_make_no_delete_shortcut_do_not_ask(lines):
     assert [v.action for v in asyncio.run(in_order(gate(), lines))] == ["allow"] * len(lines)

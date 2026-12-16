@@ -43,6 +43,13 @@ are pinned and checksum-verified into `.tools/` by `scripts/ci/tools.sh`
 install 1.98.1 --component clippy,rustfmt` and `rustup target add
 x86_64-pc-windows-msvc --toolchain 1.98.1`).
 
+Run `make tools` to install the full set. Individual CI targets install only
+their required binaries and share the same pinned Python tools environment
+when needed. The standalone `make ci-leaks` and `make ci-conflicts` scans
+use an existing project interpreter or Python 3.11+ on the path.
+`make ci-workflows` checks the tool selection. To run just that check
+offline, use `sh scripts/ci/test_tools.sh`.
+
 Workflow policy (checked by `make ci-workflows`): no `pull_request_target`,
 every action pinned by full commit SHA, a read-only token by default, a
 timeout on every job, no `continue-on-error`. A test that cannot pass on

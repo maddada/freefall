@@ -23,6 +23,15 @@ from freefall.types import Frame
 
 from test_server import frame, send, until
 from ws_test_server import socket_dir, ws_connection
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 W, H = 128, 96  # test_server.frame() size
 
@@ -170,7 +179,9 @@ def test_gate_sees_what_an_element_is():
     t = table(FIELD, SEARCH, SEND)
 
     async def verdict(line, gate=None):
-        return await (gate or SafetyGate(None)).check(parse_line(line, elements=t), None, "Task: tidy the form")
+        return await (gate or SafetyGate(None, platform="macos")).check(
+            parse_line(line, elements=t), None, "Task: tidy the form"
+        )
 
     async def run():
         # Offline heuristic: the element's name is in the risk question, so
@@ -179,7 +190,7 @@ def test_gate_sees_what_an_element_is():
         assert (await verdict("press #2")).action == "allow"
         assert (await verdict('type #1 "sudo rm -rf /"')).action == "deny"
         assert (await verdict("focus #1")).action == "allow"
-        g = SafetyGate(None)
+        g = SafetyGate(None, platform="macos")
         await g.check(parse_line("hold shift"), None, "")
         for line in ("focus #1", "press #2", 'type #1 "x"'):
             assert (await verdict(line, g)).action == "allow"  # held input alone no longer asks
@@ -187,8 +198,12 @@ def test_gate_sees_what_an_element_is():
         # With an element the offline check knows the target: pressing Search
         # in a send task runs, pressing Send asks.
         send_task = "Task: send the email to Bob"
-        assert (await SafetyGate(None).check(parse_line("press #2", elements=t), None, send_task)).action == "allow"
-        assert (await SafetyGate(None).check(parse_line("press #3", elements=t), None, send_task)).action == "confirm"
+        assert (
+            await SafetyGate(None, platform="macos").check(parse_line("press #2", elements=t), None, send_task)
+        ).action == "allow"
+        assert (
+            await SafetyGate(None, platform="macos").check(parse_line("press #3", elements=t), None, send_task)
+        ).action == "confirm"
         assert describe_command(parse_line("press #3", elements=t)) == 'press #3 (button "Send")'
 
     asyncio.run(run())
@@ -202,7 +217,7 @@ def test_risk_question_marks_element_text_as_untrusted():
 
     async def run():
         d = FakeDecider()
-        await SafetyGate(d).check(parse_line("press #3", elements=t), None, "Task: tidy")
+        await SafetyGate(d, platform="macos").check(parse_line("press #3", elements=t), None, "Task: tidy")
         text = d.calls[0]["text"]
         lines = text.split("\n")
         assert lines[0] == "Proposed action: press #3"  # the line itself, nothing from the app
@@ -211,7 +226,7 @@ def test_risk_question_marks_element_text_as_untrusted():
         assert len(name) == 80 + 2  # capped at 80 characters, plus quotes
         assert lines[2] == "Task: tidy"
         d.calls.clear()
-        await SafetyGate(d).check(parse_line("click 5 5"), None, "Task: tidy")
+        await SafetyGate(d, platform="macos").check(parse_line("click 5 5"), None, "Task: tidy")
         assert "untrusted" not in d.calls[0]["text"]  # pixel lines unchanged
 
     asyncio.run(run())

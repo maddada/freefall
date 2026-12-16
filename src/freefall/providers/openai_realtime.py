@@ -99,7 +99,12 @@ class OpenAIRealtime:
                 await send("input_audio_buffer.commit")
             await send("response.create")
             while True:
-                event = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+                # asyncio.timeout around the read only (never the yield), not
+                # wait_for: on Python 3.11 wait_for drops a cancel that lands
+                # as a message arrives.
+                async with asyncio.timeout(60):
+                    raw = await ws.recv()
+                event = json.loads(raw)
                 if event["type"] == "response.output_text.delta":
                     self.timing.mark_token()
                     yield event["delta"]

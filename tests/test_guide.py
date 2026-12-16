@@ -33,6 +33,14 @@ from freefall.types import Frame
 
 from test_elements import FIELD, RESULT, SEARCH, SEND, W, H, client, payload, table
 from test_server import frame, send, until
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
 
 
 # ----------------------------------------------------------------- grammar
@@ -183,7 +191,7 @@ def guide_brain(script, elements=None):
         decider=None,
         ring=ring,
         executor=rec,
-        gate=SafetyGate(None),
+        gate=SafetyGate(None, platform="macos"),
         clock=SessionClock(),
         printer=lambda _: None,
         elements=Elements() if elements else None,

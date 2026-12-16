@@ -86,11 +86,14 @@ class JevDecider:
             }
             evidence["frames"] = list(assets)
             body["assets"] = assets
+        headers = {"Authorization": f"Bearer {key}"}
+        if images and not self.openrouter:
+            headers["TypeSafe-Danger-Zone-Images"] = "true"
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
                 f"{self.base_url}/{path}",
                 json=body,
-                headers={"Authorization": f"Bearer {key}"},
+                headers=headers,
             )
             response.raise_for_status()
             return systemone_answers(questions, response.json(), self.name, start)

@@ -529,6 +529,84 @@ def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
 
 
+def test_a_cancelled_request_is_cancelled_at_every_loop_step():
+    """CodexClient.request (thread/start, turn/start) cancelled at each loop
+    step around Codex's immediate reply: a cancel the task accepted always
+    ends in CancelledError, never in a returned reply."""
+
+    class Echo(MemoryTransport):
+        async def send(self, msg):
+            await super().send(msg)
+            if "id" in msg and "method" in msg:
+                self.from_codex.put_nowait({"id": msg["id"], "result": {"ok": True}})
+
+    async def go():
+        t = Echo()
+        client = chatgpt.CodexClient(t)
+        client._reader = asyncio.create_task(client._read_loop())
+        lost = []
+        try:
+            for step in range(12):
+                task = asyncio.create_task(client.request("ping", {}, timeout=5))
+                for _ in range(step):
+                    await asyncio.sleep(0)
+                if not task.cancel():
+                    continue  # it had already finished: nothing to drop
+                try:
+                    await task
+                    lost.append(step)
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            await client.close()
+        return lost
+
+    assert asyncio.run(go()) == []
+
+
+def test_a_cancel_that_lands_as_a_message_arrives_still_cancels_the_turn():
+    """The brain cancels a speculative planner turn when step_done says the
+    task is done. On Python 3.11, asyncio.wait_for dropped that cancel when
+    Codex's next message (here turn/completed) arrived in the same loop step:
+    the stream then ended normally and the brain waited forever for a turn
+    it had cancelled. The cancel must win."""
+    got: list[str] = []
+    outcome: dict = {}
+
+    async def turn(t):
+        await t.from_codex.put(
+            {
+                "id": 7,
+                **note("item/tool/call", callId="c", tool="freefall_commands", arguments={"lines": ['done "ok"']}),
+            }
+        )
+
+    async def consume(p):
+        async def read():
+            async for chunk in p.stream(MSGS, images=[FRAME]):
+                got.append(chunk)
+
+        task = asyncio.create_task(read())
+        while not got:
+            await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)  # the stream is back waiting for Codex's next message
+        client = next(iter(chatgpt._CLIENTS.values()))
+        # The message and the cancel in the same loop step: the turn is still
+        # running when it is cancelled.
+        client._threads["T"].put_nowait(note("turn/completed", turn={"id": "U", "status": "completed"}))
+        assert task.cancel()
+        try:
+            await asyncio.wait_for(task, 5)
+            outcome["result"] = "finished"
+        except asyncio.CancelledError:
+            outcome["result"] = "cancelled"
+
+    run_memory(turn, consume)
+    assert got == ['done "ok"\n']
+    assert outcome["result"] == "cancelled"
+
+
 @pytest.mark.parametrize(
     "item",
     [

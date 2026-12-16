@@ -7,8 +7,12 @@ and tested on its own:
     python3 scripts/dmg_brain.py stage  --app APP --cache DIR  runtime + pinned brain into APP/Contents/Resources/brain
     python3 scripts/dmg_brain.py sign   --app APP [--identity ID]  sign the brain inside out, then the app
     python3 scripts/dmg_brain.py plan                          which release steps the environment allows
-    python3 scripts/dmg_brain.py lock                          regenerate scripts/brain-lock.txt (needs uv)
+    python3 scripts/dmg_brain.py lock                          regenerate scripts/brain-lock.txt and
+                                                               scripts/brain-lock-windows.txt (needs uv)
     python3 scripts/dmg_brain.py leaks  --app APP              fail if the build root or home folder is inside APP
+    python  scripts/dmg_brain.py check-lock   --target windows  the Windows lock matches the pins (build-msi.ps1)
+    python  scripts/dmg_brain.py check-report --target windows --report FILE
+                                                               pip installed exact pins only (build-msi.ps1)
 
 The runtime is a relocatable CPython from python-build-standalone, pinned by
 exact release, version and SHA-256 below. The brain's dependencies are the
@@ -49,6 +53,10 @@ RUNTIME_URL = (
 )
 
 LOCK = ROOT / "scripts" / "brain-lock.txt"  # every wheel the brain installs, by SHA-256
+# The Windows MSI's brain (clients/windows/packaging/build-msi.ps1): base
+# dependencies only, for the python.org embeddable Python's minor version.
+WINDOWS_LOCK = ROOT / "scripts" / "brain-lock-windows.txt"
+WINDOWS_PY_MINOR = "3.13"
 INDEX_URL = "https://pypi.org/simple"
 BRAIN_DIR = "Contents/Resources/brain"  # inside Freefall.app
 PY_REL = "python/bin/python3"  # inside BRAIN_DIR; BrainLaunch.swift uses the same path
@@ -133,19 +141,59 @@ BRAIN_EXTRAS = ("local-stt",)
 EXTRA_IMPORTS = {"local-stt": ("onnxruntime", "onnx_asr", "numpy")}
 
 
-def pinned(pyproject: Path, build: bool = False) -> dict[str, str]:
-    """Exact pins of the brain's runtime dependencies and BRAIN_EXTRAS (name ->
-    version), or with build=True of its build backend (build-system.requires)."""
+_OPS = {
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+    ">=": lambda a, b: a >= b,
+    "<=": lambda a, b: a <= b,
+    ">": lambda a, b: a > b,
+    "<": lambda a, b: a < b,
+}
+
+
+def _for_platform(dep: str, platform: str, py_minor: str) -> bool:
+    """Whether a dependency applies on sys.platform `platform` with Python
+    `py_minor`. Understood: `sys_platform == / != '...'` and
+    `python_version <op> 'X.Y'` clauses joined by `and`; any other marker stops
+    the build rather than guess."""
+    if ";" not in dep:
+        return True
+    ok = True
+    for clause in re.split(r"\s+and\s+", dep.split(";", 1)[1].strip()):
+        m = re.fullmatch(r"(sys_platform|python_version)\s*(==|!=|>=|<=|>|<)\s*['\"]([A-Za-z0-9.]+)['\"]", clause)
+        if not m or (m.group(1) == "sys_platform" and m.group(2) not in ("==", "!=")):
+            raise SystemExit(f"error: unsupported marker in dependency {dep!r}")
+        key, op, value = m.groups()
+        if key == "sys_platform":
+            ok &= _OPS[op](platform, value)
+        else:
+            ok &= _OPS[op](tuple(map(int, py_minor.split("."))), tuple(map(int, value.split("."))))
+    return ok
+
+
+def pinned(
+    pyproject: Path,
+    build: bool = False,
+    platform: str = "darwin",
+    extras: tuple[str, ...] = BRAIN_EXTRAS,
+    py_minor: str = PY_MINOR,
+) -> dict[str, str]:
+    """Exact pins of the brain's runtime dependencies and `extras` (name ->
+    version) that apply on sys.platform `platform` with Python `py_minor` (the
+    DMG: darwin, its runtime), or with build=True of its build backend
+    (build-system.requires)."""
     import tomllib
 
     data = tomllib.loads(pyproject.read_text())
     if build:
         deps = data["build-system"]["requires"]
     else:
-        extras = data["project"].get("optional-dependencies", {})
-        deps = data["project"]["dependencies"] + [d for name in BRAIN_EXTRAS for d in extras[name]]
+        optional = data["project"].get("optional-dependencies", {})
+        deps = data["project"]["dependencies"] + [d for name in extras for d in optional[name]]
     out = {}
     for d in deps:
+        if not _for_platform(d, platform, py_minor):
+            continue
         spec = d.split(";")[0].strip()
         m = re.fullmatch(r"([A-Za-z0-9_.\-]+)==([A-Za-z0-9_.+\-]+)", spec)
         if not m:
@@ -176,7 +224,7 @@ def parse_lock(text: str) -> dict[str, tuple[str, list[str]]]:
     return out
 
 
-def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str]) -> None:
+def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], name: str = LOCK.name) -> None:
     """The lock holds exactly the pins (same versions), each with a hash."""
     problems = [
         f"{n}: lock {lock[n][0] if n in lock else 'missing'}, pinned {v}"
@@ -187,18 +235,46 @@ def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str]) -> 
     problems += [f"{n}: no sha256 hash" for n, (_, hashes) in lock.items() if not hashes]
     if problems:
         raise SystemExit(
-            f"error: {LOCK.name} does not match pyproject.toml (run: python3 scripts/dmg_brain.py lock): "
+            f"error: {name} does not match pyproject.toml (run: python3 scripts/dmg_brain.py lock): "
             + "; ".join(problems)
         )
 
 
-def write_lock(root: Path = ROOT) -> None:
-    """Regenerate scripts/brain-lock.txt from pyproject.toml's exact pins with
-    uv (hashes from PyPI only, no config files, no resolution of extra deps)."""
-    pins = pinned(root / "pyproject.toml") | pinned(root / "pyproject.toml", build=True)
+# Each hash lock: file, uv's --python-platform, sys.platform for the markers,
+# the extras it ships, and the Python minor version it installs into.
+TARGETS = {
+    "macos": (LOCK, "aarch64-apple-darwin", "darwin", BRAIN_EXTRAS, PY_MINOR),
+    "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", (), WINDOWS_PY_MINOR),
+}
+
+
+def target_pins(target: str, root: Path = ROOT) -> dict[str, str]:
+    """Runtime and build-backend pins for one TARGETS entry."""
+    _, _, platform, extras, minor = TARGETS[target]
+    pyproject = root / "pyproject.toml"
+    return pinned(pyproject, platform=platform, extras=extras, py_minor=minor) | pinned(
+        pyproject, build=True, platform=platform, extras=extras, py_minor=minor
+    )
+
+
+def check_target_lock(target: str, root: Path = ROOT) -> dict[str, str]:
+    """The target's lock file matches its pins; returns the pins."""
+    lock_file = root / TARGETS[target][0].relative_to(ROOT)
+    pins = target_pins(target, root)
+    check_lock(parse_lock(lock_file.read_text()), pins, lock_file.name)
+    return pins
+
+
+def write_lock(root: Path = ROOT, target: str = "macos") -> None:
+    """Regenerate a hash lock (scripts/brain-lock.txt for the DMG,
+    scripts/brain-lock-windows.txt for the MSI) from pyproject.toml's exact pins
+    with uv (hashes from PyPI only, no config files, no resolution of extra deps)."""
+    lock_path, uv_platform, _, _, minor = TARGETS[target]
+    lock_file = root / lock_path.relative_to(ROOT)
+    pins = target_pins(target, root)
     work = root / "build" / "dmg" / "lock"
     work.mkdir(parents=True, exist_ok=True)
-    req = work / "in.txt"
+    req = work / f"in-{target}.txt"
     req.write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())))
     env = dict(os.environ, UV_CONFIG_FILE=os.devnull, UV_NO_CONFIG="1")
     subprocess.run(
@@ -210,22 +286,22 @@ def write_lock(root: Path = ROOT) -> None:
             "--generate-hashes",
             "--no-deps",
             "--python-version",
-            PY_MINOR,
+            minor,
             "--python-platform",
-            "aarch64-apple-darwin",
+            uv_platform,
             "--index-url",
             "https://pypi.org/simple",
             "--no-header",
             "--no-annotate",
             "--quiet",
             "-o",
-            str(LOCK),
+            str(lock_file),
         ],
         check=True,
         env=env,
     )
-    check_lock(parse_lock(LOCK.read_text()), pins)
-    log(f"wrote {LOCK.relative_to(root)} ({len(pins)} packages with hashes)")
+    check_lock(parse_lock(lock_file.read_text()), pins, lock_file.name)
+    log(f"wrote {lock_file.relative_to(root)} ({len(pins)} packages with hashes)")
 
 
 def check_report(report: dict, pins: dict[str, str], project: str = "freefall") -> list[dict]:
@@ -672,6 +748,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("plan")
     p.add_argument("--field", choices=["mode", "identity", "notary", "why"])
     sub.add_parser("lock")
+    c = sub.add_parser("check-lock")
+    c.add_argument("--target", choices=sorted(TARGETS), required=True)
+    r = sub.add_parser("check-report")
+    r.add_argument("--target", choices=sorted(TARGETS), required=True)
+    r.add_argument("--report", type=Path, required=True)
     k = sub.add_parser("leaks")
     k.add_argument("--app", type=Path, required=True)
     a = ap.parse_args(argv)
@@ -685,7 +766,14 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "sign":
         sign(a.app, a.identity or None, a.work)
     elif a.cmd == "lock":
-        write_lock()
+        for target in TARGETS:
+            write_lock(target=target)
+    elif a.cmd == "check-lock":
+        pins = check_target_lock(a.target)
+        log(f"{TARGETS[a.target][0].name} matches pyproject.toml ({len(pins)} exact pins, each hashed)")
+    elif a.cmd == "check-report":
+        rows = check_report(json.loads(a.report.read_text(encoding="utf-8")), target_pins(a.target))
+        log(f"pip installed {len(rows)} packages, every one an exact pin")
     elif a.cmd == "leaks":
         found = leaks(a.app, root_needles(), home_needles())
         if found:

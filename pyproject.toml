@@ -23,6 +23,9 @@ dependencies = [
   # advisories on 1.26.0 (GHSA-jpw9-pfvf-9f58, GHSA-hvrp-rf83-w775,
   # GHSA-vj7q-gjh5-988w and others); no new dependencies.
   "mcp==1.30.0",
+  # mcp's Windows-only dependency; pinned so the MSI's hash lock
+  # (scripts/brain-lock-windows.txt) holds every wheel it installs.
+  "pywin32==312; sys_platform == 'win32'",
   "annotated-types==0.8.0",
   "attrs==26.1.0",
   "cffi==2.1.1",

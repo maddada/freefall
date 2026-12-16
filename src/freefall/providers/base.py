@@ -14,6 +14,11 @@ Adapter conventions (all providers, including the OpenAI ones):
   falls back to first-token time if it is missing.
 - Use httpx directly. No vendor SDKs.
 - Never log or raise with the API key in the message.
+- An adapter that can see the same text twice (a retried turn, a reconnect
+  that resends, a tool call delivered again) yields `Delta`s: text with its
+  position in the reply and the attempt it belongs to. The brain then runs
+  each line once (`brain/stream_guard.py`). Plain `str` deltas are taken as
+  they come.
 """
 
 from __future__ import annotations
@@ -31,7 +36,24 @@ __all__ = [
     "Provider",
     "StreamTiming",
     "ProviderError",
+    "Delta",
 ]
+
+
+class Delta(str):
+    """A text delta that says where it belongs: `offset` is its position in
+    the reply's text for this `attempt`. A provider that starts the reply over
+    (a retried turn, a reconnect that resends) counts `attempt` up and starts
+    again at offset 0. The text is the str itself."""
+
+    offset: int
+    attempt: int
+
+    def __new__(cls, text: str, offset: int, attempt: int = 0) -> Delta:
+        d = super().__new__(cls, text)
+        d.offset = offset
+        d.attempt = attempt
+        return d
 
 
 class ProviderError(RuntimeError):

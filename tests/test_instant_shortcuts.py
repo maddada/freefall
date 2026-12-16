@@ -63,13 +63,15 @@ PHRASES = [
 
 @pytest.mark.parametrize("text, name", PHRASES)
 def test_shortcut_phrases_map_to_one_chord_per_platform(text, name):
-    mac, win = instant.match(text, platform="macos"), instant.match(text, platform="windows")
+    # In a browser (all but undo match only there: test_instant_browser_only).
+    mac = instant.match(text, platform="macos", app="Safari")
+    win = instant.match(text, platform="windows", app="chrome.exe")
     if name is None:
         assert mac is None and win is None
         return
     assert mac is not None and mac.kind == "press" and mac.keys == MAC[name], text
     assert win is not None and win.kind == "press" and win.keys == OTHER[name], text
-    assert instant.match(text, platform="linux").keys == OTHER[name]
+    assert instant.match(text, platform="linux", app="Firefox").keys == OTHER[name]
 
 
 @pytest.mark.parametrize(
@@ -92,7 +94,7 @@ def test_shortcut_phrases_map_to_one_chord_per_platform(text, name):
     ],
 )
 def test_ambiguous_quoted_or_longer_requests_go_to_the_model(text):
-    assert instant.match(text, platform="macos") is None
+    assert instant.match(text, platform="macos", app="Safari") is None
 
 
 @pytest.mark.parametrize("platform", ["macos", "windows"])
@@ -102,7 +104,7 @@ def test_every_shortcut_line_gets_the_gate_verdict_a_model_line_gets(monkeypatch
     as_brain_host(monkeypatch, platform)
     gate = SafetyGate(platform=platform)
     for text in ("find", "go back", "go forward", "reload", "new tab", "undo"):
-        line = instant.plan(instant.match(text, platform=platform), 640, 400)
+        line = instant.plan(instant.match(text, platform=platform, app="Google Chrome"), 640, 400)
         assert len(line) == 1 and line[0].startswith("press ")
         cmd = parse_line(line[0], width=640, height=400)
         assert asyncio.run(gate.check(cmd)).action == "allow", line
@@ -116,6 +118,7 @@ def test_spoken_find_runs_with_no_model_and_through_the_gate(monkeypatch):
 
     async def run():
         async with client("background") as (ws, s):
+            await send(ws, "client.state", held=[], frontmost_app="Safari")
             await send(ws, "input.text.append", text="Open the find bar.")
             started = await until(ws, "computer.safety.started")
             finished = await until(ws, "computer.safety.finished", cmd_id=started["cmd_id"])

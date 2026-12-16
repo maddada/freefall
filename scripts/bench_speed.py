@@ -68,6 +68,45 @@ HEADER = struct.Struct(">BdI")
 ACTS = {"click", "double", "right", "type", "press", "scroll", "drag", "focus", "open", "hold", "release", "key"}
 # The simulated FixtureApp, in frame pixels (x0 y0 x1 y1).
 W, H = 872, 576
+BANNER = (0, H - 96, W, H)  # --busy-screen: an animated banner, not in the accessibility table
+
+# Frames handed to a model in this process (the planner, and the decider for
+# risk, completion and stale-plan questions): what a cloud model would be
+# sent. Counted where the fake model, the fake decider and Codex take their
+# images (count_model_frames), so the brain itself is unchanged.
+MODEL_FRAMES = {"planner": 0, "decider": 0}
+
+
+def count_model_frames():
+    """Count images at the model calls of this process; returns the undo."""
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.chatgpt import ChatGPTProvider
+    from freefall.providers.fake import FakeProvider
+
+    saved = [(FakeProvider, "stream", FakeProvider.stream), (ChatGPTProvider, "stream", ChatGPTProvider.stream)]
+    saved.append((FakeDecider, "decide", FakeDecider.decide))
+    for cls, _, orig in saved[:2]:
+
+        def stream(self, messages, *, images=(), _orig=orig, **kw):
+            MODEL_FRAMES["planner"] += len(images)
+            return _orig(self, messages, images=images, **kw)
+
+        cls.stream = stream
+    orig_decide = FakeDecider.decide
+
+    async def decide(self, questions, *, images=(), **kw):
+        MODEL_FRAMES["decider"] += len(images)
+        return await orig_decide(self, questions, images=images, **kw)
+
+    FakeDecider.decide = decide
+
+    def undo() -> None:
+        for cls, name, orig in saved:
+            setattr(cls, name, orig)
+
+    return undo
+
+
 FIELD = (40, 120, 652, 168)
 BUTTON = (668, 120, 800, 168)
 
@@ -129,6 +168,8 @@ class BenchFixture:
         self.focused = False
         self.find_open = False
         self.scrolled = 0
+        self.busy = False  # --busy-screen
+        self.tick = 0
 
     def render(self) -> bytes:
         im = Image.new("RGB", (W, H), (236, 236, 236))
@@ -139,6 +180,10 @@ class BenchFixture:
         d.rectangle(BUTTON, fill=(60, 120, 255))
         d.text((BUTTON[0] + 40, BUTTON[1] + 16), "Search", fill=(255, 255, 255))
         d.text((40, 220), self.result, fill=(0, 0, 0))
+        if self.busy:  # a live banner (a video, a ticker): pixels change, the accessibility table does not
+            d.rectangle(BANNER, fill=(30, 30, 40))
+            d.rectangle((0, BANNER[1], (self.tick * 53) % W, BANNER[1] + 12), fill=(255, 170, 0))
+            d.text((24, BANNER[1] + 40), f"LIVE {self.tick}", fill=(255, 255, 255))
         buf = BytesIO()
         im.save(buf, "JPEG", quality=70)
         return buf.getvalue()
@@ -357,6 +402,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
     from websockets.exceptions import ConnectionClosed
 
     fx = BenchFixture()
+    fx.busy = args.busy_screen
     t0 = time.monotonic()
     seq = 0
     marks: dict[str, float] = {}
@@ -411,6 +457,13 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
                 await asyncio.sleep(1.0)
                 await frame([])
 
+        async def banner():
+            """--busy-screen: the banner moves every --busy-ms, a large changed area."""
+            while True:
+                await asyncio.sleep(args.busy_ms / 1000)
+                fx.tick += 1
+                await frame([BANNER[0], BANNER[1], BANNER[2] - BANNER[0], BANNER[3] - BANNER[1]])
+
         async def later_frame():
             await asyncio.sleep(args.render_ms / 1000)
             await frame([0, 0, W, H // 2])
@@ -452,6 +505,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
         )
         await frame([0, 0, W, H])
         hb = asyncio.create_task(heartbeat())
+        busy = asyncio.create_task(banner()) if args.busy_screen else None
         talker = None
         try:
             async with asyncio.timeout(args.timeout):
@@ -514,7 +568,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
         except TimeoutError:
             final.setdefault("state", "timeout")
         finally:
-            for task in [hb, talker, *background]:
+            for task in [hb, busy, talker, *background]:
                 if task:
                     task.cancel()
 
@@ -546,7 +600,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
     }
 
 
-async def main_async(args) -> dict:
+async def _run_all(args) -> dict:
     from freefall.config import load_config
     from freefall.server import Hub
     from freefall.server import session as session_mod
@@ -604,8 +658,11 @@ async def main_async(args) -> dict:
                 )
                 pcm = mix_noise(pcm_clean, rng)
                 before = set(runs_dir.glob("*.jsonl")) if runs_dir.exists() else set()
+                MODEL_FRAMES.update(planner=0, decider=0)
                 r = await one_run(args.port, sc, pcm, speech_end_s, args, rng)
                 await asyncio.sleep(0.2)  # let the session close its log
+                r["planner_frames"], r["decider_frames"] = MODEL_FRAMES["planner"], MODEL_FRAMES["decider"]
+                r["model_frames"] = r["planner_frames"] + r["decider_frames"]
                 if codex_settings is not None:
                     from freefall.providers import chatgpt
 
@@ -614,16 +671,25 @@ async def main_async(args) -> dict:
                 for p in sorted(set(runs_dir.glob("*.jsonl")) - before):
                     events += [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
                 r["planner_turns"] = sum(1 for e in events if e.get("type") == "turn_done")
+                r["replans_skipped"] = sum(1 for e in events if e.get("type") == "replan_skipped")
                 r["run"] = i
                 runs.append(r)
                 print(
                     f"{name} {i}: {'ok' if r['ok'] else 'FAIL'} state={r['state']} endpoint={r['endpoint_ms']} "
                     f"feedback={r['feedback_ms']} action={r['action_ms']} answer={r['answer_ms']} "
-                    f"done={r['done_ms']} turns={r['planner_turns']}",
+                    f"done={r['done_ms']} turns={r['planner_turns']} frames={r['model_frames']}",
                     flush=True,
                 )
             out[name] = runs
     return out
+
+
+async def main_async(args) -> dict:
+    undo = count_model_frames()
+    try:
+        return await _run_all(args)
+    finally:
+        undo()  # tests run in the same process: leave the classes as they were
 
 
 COLUMNS = (
@@ -632,13 +698,18 @@ COLUMNS = (
     ("pointer", "pointer_ms"),
     ("action", "action_ms"),
     ("answer", "answer_ms"),
+    ("done", "done_ms"),
 )
 
 
 def table(results: dict) -> str:
     """p50 / p95 in ms from the end of speech; '-' where the scenario has no such event."""
-    head = "| scenario | " + " | ".join(f"{c} p50 / p95" for c, _ in COLUMNS) + " | planner calls | success |"
-    rows = [head, "|---|" + "---:|" * (len(COLUMNS) + 2)]
+    head = (
+        "| scenario | "
+        + " | ".join(f"{c} p50 / p95" for c, _ in COLUMNS)
+        + " | planner calls | frames to model | success |"
+    )
+    rows = [head, "|---|" + "---:|" * (len(COLUMNS) + 3)]
     for name, runs in results.items():
         cells = []
         for _, key in COLUMNS:
@@ -646,8 +717,11 @@ def table(results: dict) -> str:
             m, p = pct(xs, 0.5), pct(xs, 0.95)
             cells.append("-" if m is None else f"{m:.0f} / {p:.0f}")
         turns = sum(r["planner_turns"] for r in runs) / max(1, len(runs))
+        # Runs recorded before frames were counted show "-", not 0.
+        counted = [r["model_frames"] for r in runs if "model_frames" in r]
+        frames = "-" if not counted else f"{sum(counted) / len(counted):.1f}"
         ok = sum(1 for r in runs if r["ok"])
-        rows.append(f"| {name} | " + " | ".join(cells) + f" | {turns:.1f} | {ok}/{len(runs)} |")
+        rows.append(f"| {name} | " + " | ".join(cells) + f" | {turns:.1f} | {frames} | {ok}/{len(runs)} |")
     return "\n".join(rows)
 
 
@@ -679,6 +753,12 @@ def main() -> int:
     ap.add_argument("--render-ms", type=float, default=150, help="simulated app reaction + capture delay")
     ap.add_argument("--ax-ms", type=float, default=100, help="simulated AX table read after each frame")
     ap.add_argument("--timeout", type=float, default=30)
+    ap.add_argument(
+        "--busy-screen",
+        action="store_true",
+        help="an animated banner changes a large part of the screen every --busy-ms; it is not in the AX table",
+    )
+    ap.add_argument("--busy-ms", type=float, default=250, help="banner frame interval with --busy-screen")
     ap.add_argument("--scratch", default=str(ROOT / ".scratch" / "perf"))
     ap.add_argument(
         "--planner",
@@ -724,7 +804,8 @@ def main() -> int:
             else f"ttft {args.ttft_ms:.0f} ms, "
         )
         + f"stt {args.stt_ms:.0f} ms, decision {args.decide_ms:.0f} ms, "
-        f"jitter {args.jitter:.2f}\nmachine: {machine()}\ndate: {time.strftime('%Y-%m-%d')}\n"
+        + (f"busy screen every {args.busy_ms:.0f} ms, " if args.busy_screen else "")
+        + f"jitter {args.jitter:.2f}\nmachine: {machine()}\ndate: {time.strftime('%Y-%m-%d')}\n"
         "ms from the end of speech"
     )
     out = Path(args.scratch) / f"speed-result-{args.label}.json"

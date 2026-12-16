@@ -27,6 +27,7 @@ class ExecResult:
     posted_client_t: float | None = None
     injected: bool = False
     error: str | None = None
+    opened_app: str | None = None
 
 
 class Executor:

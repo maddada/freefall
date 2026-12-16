@@ -48,6 +48,10 @@ from ws_test_server import socket_dir, ws_connection
         ("zoom in", "press", dict(keys=("cmd", "="))),
         ("zoom out", "press", dict(keys=("cmd", "-"))),
         ("press cmd+t", "press", dict(keys=("cmd", "t"))),
+        # Any whitespace after the verb, not just a literal space (#422):
+        # pasted text with a tab or nonbreaking space is still this command.
+        ("press\tcmd+t", "press", dict(keys=("cmd", "t"))),
+        ("press\u00a0cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
         ("press return", "press", dict(keys=("return",))),
         ("click", "click", dict(count=1, button="left")),
@@ -55,9 +59,22 @@ from ws_test_server import socket_dir, ws_connection
         ("double\tclick", "click", dict(count=2)),
         ("right-click here", "click", dict(button="right")),
         ("right\u00a0click", "click", dict(button="right")),
+        # A run of whitespace between the modifier and "click" is still that
+        # click (#422): pasted text often carries tabs, double spaces or
+        # nonbreaking spaces, and none of them may downgrade the action.
+        ("double  click", "click", dict(count=2)),
+        ("right  click", "click", dict(button="right")),
+        ("double\u00a0\u00a0click", "click", dict(count=2)),
+        ("right \t click", "click", dict(button="right")),
+        ("double \u00a0 click", "click", dict(count=2)),
+        ("right\u2003click", "click", dict(button="right")),
         ("type hello world", "type", dict(text="hello world")),
         ('type "see you at 5, ok"', "type", dict(text="see you at 5, ok")),
+        ("type\thello", "type", dict(text="hello")),
+        ("type\u00a0hello", "type", dict(text="hello")),
         ("open Safari", "open", dict(text="Safari")),
+        ("open\tSafari", "open", dict(text="Safari")),
+        ("open\u00a0Safari", "open", dict(text="Safari")),
         ("open the Downloads folder", "open", dict(text="Downloads")),
         ("open System Settings", "open", dict(text="System Settings")),
         ("open ~/Projects", "open", dict(text="~/Projects")),
@@ -92,6 +109,31 @@ def test_grammar_matches(text, kind, extra):
 )
 def test_everything_else_goes_to_the_model(text):
     assert instant.match(text) is None
+
+
+@pytest.mark.parametrize("gap", [" \t\u00a0", " " * 600], ids=["mixed", "padded"])
+def test_strip_only_the_separators_of_trailing_words(gap):
+    assert instant.match(f"open my Rain  Notes{gap}APP,{gap}Please.!") == instant.Intent("open", text="Rain  Notes")
+    assert instant.match(f"open the Downloads{gap}folder{gap}application") == instant.Intent("open", text="Downloads")
+    assert instant.match(f"press the ctrl+t{gap}keys{gap}please") == instant.Intent("press", keys=("control", "t"))
+    assert instant.match(f'type "hello  there"{gap}please') == instant.Intent("type", text="hello  there")
+    assert instant.match(f"scroll down,,{gap}please!") is None
+
+
+def test_padded_requests_match_or_fall_through_promptly():
+    # Pasted columns can contain long runs of spaces. As in the safety
+    # timing test, take the best of three to tolerate a busy runner.
+    gap = " " * 1900
+    elapsed = []
+    for _ in range(3):
+        start = time.perf_counter()
+        assert instant.match(f'type "A{gap}B"') == instant.Intent("type", text=f"A{gap}B")
+        assert instant.match(f"press ctrl{gap}t") == instant.Intent("press", keys=("control", "t"))
+        assert instant.match(f"open Downloads{gap}folder") == instant.Intent("open", text="Downloads")
+        assert instant.match(f"open Notes{gap}and type hello") is None
+        assert instant.match(f"scroll down,{gap}please continue") is None
+        elapsed.append(time.perf_counter() - start)
+    assert min(elapsed) < 0.05, elapsed
 
 
 def test_again_and_a_little_more_only_within_15_s_of_a_scroll():

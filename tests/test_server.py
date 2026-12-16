@@ -135,7 +135,7 @@ def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
         async with client("background") as (ws, s):
             # Holding keys is not irreversible: no prompt (a prompt would
             # stall here until the 3 s timeout).
-            lines = ["hold cmd", "press q", "release cmd"]
+            lines = ["hold cmd", "press t", "release cmd"]  # cmd+t: cmd+q would ask (it quits)
             work = asyncio.create_task(s.call("act", lines=lines))
             for line in lines:
                 command = (await until(ws, "computer.commands"))["cmds"][0]

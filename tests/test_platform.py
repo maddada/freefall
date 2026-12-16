@@ -82,9 +82,10 @@ def test_gate_uses_the_clients_platform_not_the_brains(monkeypatch):
     # a brain on its own machine, tests/brain_host.py).
     as_brain_host(monkeypatch, "windows")
     win = SafetyGate(platform="windows")
-    # Only deleting asks (main's policy); locking, Run and closing do not.
+    # Deleting and closing ask by rule; locking and Run do not.
     assert win.rule_check(parse_line("press shift+del")).action == "confirm"
-    for line in ("press alt+f4", "press win+r", "press win+l"):
+    assert win.rule_check(parse_line("press alt+f4")).action == "confirm"
+    for line in ("press win+r", "press win+l"):
         assert win.rule_check(parse_line(line)) is None, line
     # cmd+backspace is {cmd, delete}; a Windows brain reads the word "delete"
     # as forward delete (act/keys.py normalize_key).

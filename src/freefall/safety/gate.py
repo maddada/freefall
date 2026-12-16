@@ -1,15 +1,17 @@
 """Safety gate: allow / confirm / deny every command before it runs.
 
 Order of checks:
-1. Hard deny rules (dangerous shell text, typing into a terminal like `sudo`).
-2. Always-confirm rules (key combos that delete files, send shortcuts,
-   typed text with a line break: it presses Return mid-text, which can send
+1. Hard deny rules (dangerous shell text, typing into a terminal like `sudo`,
+   a typed Freefall agent with its checks off). Typing a Freefall command
+   that starts an agent asks.
+2. Always-confirm rules (key combos that delete files, quit an app or close
+   a window or tab, send shortcuts, typed text with a line break: it presses Return mid-text, which can send
    a message).
 3. Decider `risk` score for mutating commands, with a timeout; the offline
    heuristic answers if the decider is slow or fails. The question asks only
    about irreversible, high-risk actions: sending a message or email,
    deleting, purchases and payments, entering credentials. Everything else
-   (holds, drags, pastes, quitting an app, ordinary clicks and typing) runs
+   (holds, drags, pastes, ordinary clicks and typing) runs
    without a prompt.
 4. Floor: a target element whose own name is a risky word (button "Delete
    selected", "Send", "Submit", "Pay") asks even on a low score, since the
@@ -37,7 +39,8 @@ the lists, digits, or a script it does not cover). The name floor must be
 empty too. Everything else takes the normal path.
 
 `confirmations=False` (the user turned confirmations off) turns every
-`confirm` into `allow`; deny rules still apply.
+`confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
+which still ask; deny rules still apply.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
@@ -90,9 +93,13 @@ from ..types import Frame
 # not a pipe into bash.
 # Cost: the pipe scan stops at the next curl/wget (whose own match covers the
 # rest), and the substitution scan stops at the next shell word and skips
-# whole $(...) groups, so text is not rescanned from many starts. The slowest
-# input found (`sh$(` repeated, every group left open) takes about 9 ms at
-# the 2,000-character `type` cap.
+# whole $(...) groups, so text is not rescanned from many starts. The
+# whitespace after the pipe is possessive (`\s*+`, Python 3.11+): the target
+# never starts with whitespace, so giving some back cannot help, and without
+# it `curl x | ` plus 1,991 spaces tried every split between this `\s*` and
+# the target's own, about 0.7 s (now under 1 ms). The slowest input found
+# (`sh$(` repeated, every group left open) takes about 10-12 ms at the
+# 2,000-character `type` cap (Apple M-series, Python 3.11 and 3.13).
 _SHELL = r"(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b"
 _FETCH = r"\b(?:curl|wget)\b"
 # Programs that run the command after them: `| env -i sh`, `| xargs -0 sh -c`.
@@ -101,9 +108,13 @@ _WRAP = (
     r"caffeinate|unbuffer)"
 )
 _PIPE = r"(?<!\|)(?<!\|\s)\|(?!\|)&?"
+# The path before a wrapper or shell: anything up to its last /, except
+# whitespace and shell operators (`~/sh`, `a@b/sh`, `$HOME/bin/bash`, a soft
+# hyphen inside a directory name).
+_PATH = r"[^\s|;&()<>`]*/"
 _TARGET = (
-    rf"[({{]?\s*(?:(?:[\w./-]*/)?{_WRAP}\b[^|;&()\r\n]*?\s)?"
-    rf"(?:(?:[\w./-]*/)?{_SHELL}|\$\{{?SHELL\b)"
+    rf"[({{]?\s*(?:(?:{_PATH})?{_WRAP}\b[^|;&()\r\n]*?\s)?"
+    rf"(?:(?:{_PATH})?{_SHELL}|\$\{{?SHELL\b)"
 )
 _OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\(|`)"
 _STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
@@ -114,7 +125,7 @@ _BETWEEN = (
     r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
 )
 _REMOTE_SCRIPT = (
-    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*{_TARGET}"
+    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
     rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
 )
 DENY_TEXT = re.compile(
@@ -123,10 +134,16 @@ DENY_TEXT = re.compile(
     re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead
-# of blocking ordinary prose such as "please format the report".
+# of blocking ordinary prose such as "please format the report". The path
+# before the command is anything up to its last \ or /, except whitespace,
+# shell operators, quotes and a colon after the drive (`%windir%\x\del`, a
+# soft hyphen in a folder name; a URL such as https://e.x/del is not a path).
+# The whitespace after a shell name or option is possessive: what follows it
+# never starts with whitespace, and without it `cmd` plus 1,996 spaces took
+# about 0.5 s trying every split between the three runs.
 WINDOWS_DENY_TEXT = re.compile(
-    r"""(?:^|[;&|({'\r\n"]|\b(?:cmd|powershell|pwsh)(?:\.exe)?\s+(?:[/-]\w+\s+)*)\s*
-        @?(?:(?:[a-z]:)?[\\/\w.-]*[\\/])?
+    r"""(?:^|[;&|({'\r\n"]|\b(?:cmd|powershell|pwsh)(?:\.exe)?\s++(?:[/-]\w+\s++)*)\s*+
+        @?(?:(?:[a-z]:)?[^\s;&|(){}<>'":]*[\\/])?
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
@@ -140,9 +157,94 @@ WINDOWS_DENY_TEXT = re.compile(
         )""",
     re.I | re.X,
 )
-# Windows: Shift+Delete deletes files without the Recycle Bin. Like the macOS
-# list below, only deleting asks; locking, Run and closing an app do not.
+# Characters that type as Return: line feed and carriage return, Enter
+# (U+0003), the other line breaks Python splits lines on (vertical tab, form
+# feed, file/group/record separators, next line) and the Unicode line and
+# paragraph separators.
+LINE_BREAKS = frozenset("\n\r\x03\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+# The same set inside a regex character class.
+_BREAKS = "".join(re.escape(ch) for ch in sorted(LINE_BREAKS))
+
+# Typing a command that starts another Freefall agent (public #63: under
+# --live the model retyped a `freefall run --live --yes-live ...` it saw on
+# screen into a terminal and pressed Return, at risk 0). Such a command asks;
+# one that also turns the new agent's checks off is refused. The CLI accepts
+# flag prefixes, so `--yes` is --yes-live and `--no-c` is --no-confirm. This
+# sees a command typed in one go only: not history recall, an alias, or a
+# command typed in pieces.
+_FREEFALL_AGENT = re.compile(
+    rf"""(?:\A|(?<=[\s;&|(`'"{_BREAKS}]))
+        (?:
+            (?:[\w.~:%$-]*[\\/])*(?:python[\d.]*|py)(?:\.exe)?['"]?(?:\s+-[\w.]+)*
+            \s+-m\s+(?:freefall|freefall)(?:\.cli)?
+          | (?:(?:uvx|pipx\s+run|uv\s+(?:tool\s+)?run)\s+)?
+            (?:['"][^'"{_BREAKS}]*[\\/]|(?:[\w.~:%$-]*[\\/])*)(?:freefall|freefall)(?:-client)?(?:\.exe)?['"]?
+        )
+        \s+(?:run|serve|connect|mcp)\b""",
+    re.I | re.X,
+)
+_COMMAND_LEAD = frozenset(" \t'\"(`")  # skipped back over before a command start (with any \s)
+_COMMAND_END = re.compile(rf"[;&|`){_BREAKS}]")
+# Separators inside quotes (a task text "open Notes (or Pages); then") do not
+# end the command; a line break does.
+_QUOTED = re.compile(rf"""'[^'{_BREAKS}]*'|"[^"{_BREAKS}]*\"""")
+# --yes-live, --no-confirm and their prefixes; connect's --confirmations off
+# and --confirm yes (a headless client then says yes to every confirmation).
+_CHECKS_OFF = re.compile(
+    r"""(?<!\S)(?:--y[\w-]*|--no-c[\w-]*|--confirmations(?:\s+|=)['"]?off\b|--confirm(?:\s+|=)['"]?yes\b)""",
+    re.I,
+)
+
+
+def at_command_position(text: str, start: int) -> bool:
+    """Whether a shell starts a new command at text[start]: the start of the
+    text or of a line (any of LINE_BREAKS: each types as Return), or after
+    ; & | $(, also opening a subshell or backtick substitution there.
+    Mid-sentence Markdown code and prose are not. Linear: one step back per
+    skipped character (a regex search here grew with the square of the input)."""
+    j = start
+    while j > 0 and (text[j - 1] in _COMMAND_LEAD or text[j - 1].isspace()):
+        j -= 1
+    if j == 0 or text[j - 1] in ";&|" or text[j - 1] in LINE_BREAKS:
+        return True
+    if text[j - 1] == "$" and text[j : j + 1] == "(":
+        return True
+    return any(ch in LINE_BREAKS for ch in text[j:start])
+
+
+# A backslash before any character that types as Return continues the command
+# on the next line, so the command is read as one line.
+_CONTINUATION = re.compile(rf"\\[{_BREAKS}]")
+
+
+def starts_freefall_agent(text: str) -> str | None:
+    """'deny' when the text runs a Freefall agent with its checks off,
+    'confirm' when it runs one at all, else None."""
+    found = None
+    for t in dict.fromkeys(_CONTINUATION.sub("", v) for v in (text, normalize_for_deny(text))):
+        masked = _QUOTED.sub(lambda q: re.sub(r"[;&|`)]", " ", q.group()), t)
+        for m in _FREEFALL_AGENT.finditer(t):
+            end = _COMMAND_END.search(masked, m.end())
+            args = t[m.end() : end.start() if end else len(t)]
+            if at_command_position(t, m.start()) and _CHECKS_OFF.search(args):
+                return "deny"
+            found = "confirm"
+    return found
+
+
+# Windows: Shift+Delete deletes files without the Recycle Bin. Locking and
+# Run do not ask; closing does (CLOSE_COMBOS below).
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
+# Quitting an app and closing a window or tab can lose unsaved work and
+# whatever the window held, and the model cannot see what that is: these ask
+# at any risk score, like deleting, and also with confirmations off (the
+# switch is not meant to allow losing unsaved work). A chord that contains
+# one asks too (cmd+shift+q logs out, cmd+option+w closes every window).
+CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
+# Windows and Linux: Alt+F4 closes the window or app, Ctrl+F4 and Ctrl+W close
+# a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
+WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {"control", "q"}]
+CLOSE_REASON = "quits or closes"
 
 
 def normalize_for_deny(text: str) -> str:
@@ -184,11 +286,6 @@ def is_focus_key(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") in FOCUS_KEYS
 
 
-# Characters that type as Return: line feed and carriage return, Enter
-# (U+0003), the other line breaks Python splits lines on (vertical tab, form
-# feed, file/group/record separators, next line) and the Unicode line and
-# paragraph separators.
-LINE_BREAKS = frozenset("\n\r\x03\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 MODIFIER_KEYS = {"cmd", "control", "option", "shift", "fn"}
 CHORD_MODIFIERS = {"cmd", "control", "option"}
 
@@ -453,6 +550,7 @@ class SafetyGate:
         self.held: set[str] = set()
         pc = self.platform != "macos"
         self.confirm_combos = CONFIRM_COMBOS + WINDOWS_CONFIRM_COMBOS if pc else CONFIRM_COMBOS
+        self.close_combos = CLOSE_COMBOS + WINDOWS_CLOSE_COMBOS if pc else CLOSE_COMBOS
         self.send_combos = WINDOWS_SEND_COMBOS if pc else SEND_COMBOS
         self.safe_combos = WINDOWS_SAFE_COMBOS if pc else SAFE_COMBOS
 
@@ -479,6 +577,8 @@ class SafetyGate:
         combo = "+".join(sorted(keys))
         if any(c <= keys for c in self.confirm_combos):
             return Verdict("confirm", f"deletes: {combo}")
+        if any(c <= keys for c in self.close_combos):
+            return Verdict("confirm", f"{CLOSE_REASON}: {combo}")
         if any(c <= keys for c in self.send_combos):
             return Verdict("confirm", f"sends: {combo}")
         return None
@@ -492,6 +592,11 @@ class SafetyGate:
                 self.platform == "windows" and WINDOWS_DENY_TEXT.search(text)
             ):
                 return Verdict("deny", "dangerous shell text")
+            agent = starts_freefall_agent(text)
+            if agent == "deny":
+                return Verdict("deny", "starts another Freefall agent with its checks off")
+            if agent == "confirm":
+                return Verdict("confirm", "starts another Freefall agent")
             if has_line_break(text):
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
@@ -609,9 +714,10 @@ class SafetyGate:
         backend = ""
         if self.decider is not None:
             try:
-                answers = await asyncio.wait_for(
-                    self.decider.decide([question], text=text, images=images), timeout=self.timeout_s
-                )
+                # asyncio.timeout, not wait_for: a turn the brain cancels must
+                # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
+                async with asyncio.timeout(self.timeout_s):
+                    answers = await self.decider.decide([question], text=text, images=images)
                 backend = getattr(self.decider, "name", "decider")
             except MalformedDecision:
                 # It answered, with nothing usable (decide/nemotron.py): like
@@ -729,8 +835,31 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if v.action == "confirm" and not self.confirmations:
+            closes = self.closes(cmd)
+            if closes:
+                # Quit and close shortcuts ask even with confirmations off.
+                return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
+
+    def closes(self, cmd: Command) -> str | None:
+        """The close reason when the line, with the keys held now, quits an
+        app or closes a window or tab, else None. Checked on its own, not
+        through rule_check: an earlier rule (a delete combo, multiline text)
+        names the line first, and cmd+delete+q still quits."""
+        keys = self.keys_down(cmd)
+        if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
+            if any(c <= keys for c in self.close_combos):
+                return f"{CLOSE_REASON}: {'+'.join(sorted(keys))}"
+        if cmd.verb in TEXT_VERBS:
+            held = self.held_keys()
+            if held & CHORD_MODIFIERS:
+                # Under a held modifier each typed character is a chord.
+                for ch in cmd.args["text"]:
+                    chord = held | {typed_key(ch)}
+                    if any(c <= chord for c in self.close_combos):
+                        return f"{CLOSE_REASON}: {'+'.join(sorted(chord))}"
+        return None
 
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
@@ -760,7 +889,8 @@ class SafetyGate:
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
     prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
     try:
-        answer = await asyncio.wait_for(asyncio.to_thread(input, prompt), timeout=60)
+        async with asyncio.timeout(60):
+            answer = await asyncio.to_thread(input, prompt)
     except Exception:
         return False
     return answer.strip().lower() in {"y", "yes"}

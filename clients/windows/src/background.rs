@@ -128,7 +128,15 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 out.push(Msg::Key { msg, vk });
             }
             PlannedEvent::Unicode { text } => {
-                out.extend(keys::utf16_units(text).into_iter().map(|unit| Msg::Char { unit }));
+                for piece in keys::typed(text) {
+                    match piece {
+                        keys::Typed::Key(vk) => {
+                            out.push(Msg::Key { msg: WM_KEYDOWN, vk });
+                            out.push(Msg::Key { msg: WM_KEYUP, vk });
+                        }
+                        keys::Typed::Unit(unit) => out.push(Msg::Char { unit }),
+                    }
+                }
             }
             PlannedEvent::Sleep { ms } => out.push(Msg::Sleep { ms: *ms }),
         }
@@ -269,5 +277,26 @@ mod tests {
         assert_eq!(point_lparam(-1, 0), 0x0000_FFFF);
         assert_eq!(key_lparam(WM_KEYDOWN, 0x1C, false), 0x001C_0001);
         assert_eq!(key_lparam(WM_KEYUP, 0x1C, false) as u32, 0xC01C_0001);
+    }
+
+    #[test]
+    fn unicode_newlines_and_tabs_emit_key_messages() {
+        let got = messages(&[PlannedEvent::Unicode {
+            text: "a\r\nb\tc".into(),
+        }])
+        .unwrap();
+        let key = |msg, vk| Msg::Key { msg, vk };
+        assert_eq!(
+            got,
+            vec![
+                Msg::Char { unit: b'a' as u16 },
+                key(WM_KEYDOWN, keys::VK_RETURN),
+                key(WM_KEYUP, keys::VK_RETURN),
+                Msg::Char { unit: b'b' as u16 },
+                key(WM_KEYDOWN, keys::VK_TAB),
+                key(WM_KEYUP, keys::VK_TAB),
+                Msg::Char { unit: b'c' as u16 },
+            ]
+        );
     }
 }

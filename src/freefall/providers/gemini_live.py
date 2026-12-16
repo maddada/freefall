@@ -259,19 +259,24 @@ class GeminiLiveSession:
             proxy=ws_proxy(url),
         )
         self._ws = await self._ws_cm.__aenter__()
-        if timing is not None:
-            timing.mark_headers()
+        try:
+            if timing is not None:
+                timing.mark_headers()
 
-        setup_msg = build_setup_message(
-            self.model,
-            self.config,
-            system_instruction=self.system_instruction,
-            tools=self.tools,
-            max_tokens=self.max_tokens,
-            resumption_handle=self.state.valid_handle(self._clock()),
-        )
-        await self._send_json(setup_msg)
-        await self._await_setup_complete()
+            setup_msg = build_setup_message(
+                self.model,
+                self.config,
+                system_instruction=self.system_instruction,
+                tools=self.tools,
+                max_tokens=self.max_tokens,
+                resumption_handle=self.state.valid_handle(self._clock()),
+            )
+            await self._send_json(setup_msg)
+            await self._await_setup_complete()
+        except BaseException:
+            # A socket that never finished setup is closed, not left in self._ws.
+            await self.close()
+            raise
 
     def _ws_closed_error(self, exc: ConnectionClosed) -> ProviderError:
         close = exc.rcvd or exc.sent
@@ -283,9 +288,16 @@ class GeminiLiveSession:
     async def _await_setup_complete(self) -> None:
         deadline = self._clock() + self.config.recv_timeout_s
         while True:
-            remaining = max(0.1, deadline - self._clock())
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise ProviderError("Gemini Live setup timed out")
             try:
-                raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
+                # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops
+                # a cancel that lands as a message arrives.
+                async with asyncio.timeout(remaining):
+                    raw = await self._ws.recv()
+            except TimeoutError as exc:
+                raise ProviderError("Gemini Live setup timed out") from exc
             except ConnectionClosed as exc:
                 raise self._ws_closed_error(exc) from exc
             msg = _decode_ws_message(raw)
@@ -347,7 +359,8 @@ class GeminiLiveSession:
         """
         while True:
             if self.state.go_away_received and self.state.valid_handle(self._clock()):
-                await self._rotate()
+                if not await self._rotate():
+                    raise ProviderError("Gemini Live WebSocket rotation failed")
             ws = self._ws
             if ws is None:
                 raise ProviderError("Gemini Live WebSocket is not connected")
@@ -666,7 +679,7 @@ class GeminiLiveProvider:
         max_tokens: int = 800,
         audio: AsyncIterator[bytes] | None = None,
         frames: AsyncIterator[Frame] | None = None,
-        pace_images: bool = False,
+        pace_images: bool | None = None,
     ) -> AsyncIterator[str]:
         """Run one Live turn: send screen frames (<= 1 fps), messages, and optional
         mic PCM audio chunks, yielding text deltas as soon as they arrive.
@@ -688,7 +701,10 @@ class GeminiLiveProvider:
         try:
             await session.connect(timing=self.timing)
 
-            # Send static batch of frames (respecting <= 1 fps cap).
+            # Planner prompts reference images by position. Wait for each slot
+            # unless that would delay live audio or video.
+            if pace_images is None:
+                pace_images = audio is None and frames is None
             for frame in images:
                 await session.send_frame(frame, wait=pace_images)
 

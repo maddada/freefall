@@ -227,13 +227,16 @@ struct PopoverView: View {
     /// The latest answer in words: copy it, or type it into the field you were in.
     func answerCard(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(text: "Answer", trailing: AnyView(Button("Dismiss") { state.answer = nil }.buttonStyle(LinkButton())))
+            SectionHeader(text: state.answerIsProblem ? "What happened" : "Answer",
+                          trailing: AnyView(Button("Dismiss") { state.answer = nil }.buttonStyle(LinkButton())))
             Text(text).font(T.body).foregroundStyle(P.ink).lineLimit(6).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
                 Button("Copy") { state.copyAnswer() }.buttonStyle(SecondaryButton())
-                Button("Insert") { state.insertAnswer() }.buttonStyle(SecondaryButton())
-                    .help("Types the answer into the field you were in, through the safety checks, in the current mode.")
+                if !state.answerIsProblem {  // an error is for reading, never for typing into an app
+                    Button("Insert") { state.insertAnswer() }.buttonStyle(SecondaryButton())
+                        .help("Types the answer into the field you were in, through the safety checks, in the current mode.")
+                }
                 Spacer()
                 if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2) }
             }

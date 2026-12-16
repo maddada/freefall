@@ -2,6 +2,8 @@ import AVFoundation
 import AppKit
 import FreefallCore
 
+extension AXNode: ContextNode {}
+
 /// Answers `ax.query`: the actionable elements of the target app (or, only
 /// in a session without a target, the frontmost app) with their frames in
 /// screenshot pixels. The brain matches spoken targets ("the search field",
@@ -32,7 +34,7 @@ public enum AXSearch {
     /// Password fields (NSSecureTextField reports role AXTextField with
     /// subrole AXSecureTextField) are never listed, so their values never leave.
     public static func isSecure(role: String, subrole: String) -> Bool {
-        role == "AXSecureTextField" || subrole == "AXSecureTextField"
+        ElementContext.isSecure(role: role, subrole: subrole)
     }
 
     public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
@@ -46,14 +48,30 @@ public enum AXSearch {
         guard let a, let m = mapping else { return (nil, []) }
         let root = AXNode.application(pid: a.processIdentifier)
         var out: [(AXNode, AXElementInfo)] = []
+        let windows = root.allWindows
+        // Open menus, popovers, sheets and dialogs are walked first, so the
+        // node and element caps never cut them for controls behind them.
+        // Only this app's tree: the same root, the same secure-field rule.
+        let transient = transientRoots(root, windows: windows)
         // Each node with the nearest named ancestor and the dialog text it
-        // inherits (ElementContext), for the brain's safety gate.
-        var stack = root.allWindows.map { ($0, "", "") }
+        // inherits (ElementContext), for the brain's safety gate, and the
+        // open container it sits in (`layer`).
+        // The last field is true only for an open container's own entry.
+        var stack: [(AXNode, String, String, String?, Bool)] = windows.map { ($0, "", "", nil, false) }
+        // An open container starts with the dialog text of the dialog it sits
+        // in (a popover in a "Delete account?" dialog window), as it would
+        // have had walked from its window: the gate reads it.
+        stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) }
         var seen = 0
-        while let (n, ancestor, dialog) = stack.popLast(), seen < maxNodes, out.count < limit {
+        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit {
             seen += 1
+            // An open container is walked once, from its own entry: not again
+            // from its window, nor from a dialog window it sits in (a popover
+            // or sheet inside a dialog).
+            if !isRoot, transient.contains(where: { CFEqual($0.node.element, n.element) }) { continue }
             let role = n.role, subrole = n.subrole
             if isSecure(role: role, subrole: subrole) { continue }  // and nothing under it
+            let layer = ElementContext.layer(role: role, subrole: subrole) ?? inherited
             let title = n.title, label = n.label
             if roles.contains(role), let f = n.frame, f.width > 1, f.height > 1,
                let p0 = m.toShot(f.minX, f.minY), let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5),
@@ -70,7 +88,7 @@ public enum AXSearch {
                                                  id: id.nilIfEmpty, value: value.nilIfEmpty,
                                                  x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y),
                                                  help: help.nilIfEmpty, ancestor: unnamed ? ancestor.nilIfEmpty : nil,
-                                                 dialog: dialog.nilIfEmpty)))
+                                                 dialog: dialog.nilIfEmpty, layer: layer)))
                 }
             }
             // Text fields and buttons rarely hold more actionable children.
@@ -78,27 +96,55 @@ public enum AXSearch {
                 let own = title.isEmpty ? label : title
                 let childAncestor = ElementContext.ancestor(role: role, ownName: own, inherited: ancestor)
                 let childDialog = ElementContext.isDialog(role: role, subrole: subrole, title: own) ? dialogText(n, title: own) : dialog
-                stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog) })
+                stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
         return (a.localizedName, out)
+    }
+
+    /// The app's open menus, popovers, sheets and dialogs, found cheaply
+    /// (a few attribute reads, no tree walk): dialog windows, sheets and
+    /// popovers directly in a window, menus and popovers hanging off the
+    /// app (context and pop-up menus), the open menu of the menu bar, and
+    /// the container the focused element sits in. Closed menus have no
+    /// frame and are left out. Never another app: everything comes from `root`.
+    static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {
+        var out: [(node: AXNode, layer: String)] = []
+        func add(_ n: AXNode) {
+            guard let layer = ElementContext.layer(role: n.role, subrole: n.subrole) else { return }
+            guard let f = n.frame, f.width > 1, f.height > 1 else { return }
+            if out.contains(where: { CFEqual($0.node.element, n.element) }) { return }
+            out.append((n, layer))
+        }
+        root.children.forEach(add)  // context and pop-up menus
+        for w in windows {
+            add(w)  // a dialog or alert window
+            w.children.forEach(add)  // its sheet or popover
+        }
+        // An open menu bar menu hangs off its selected item.
+        if let bar = root.node(kAXMenuBarAttribute) {
+            for item in bar.children where (item.attr(kAXSelectedAttribute) as? Bool) == true { item.children.forEach(add) }
+        }
+        // Focus sits in what just opened (a menu item, a popover's field).
+        var p = root.focused
+        for _ in 0..<16 {
+            guard let n = p else { break }
+            let role = n.role
+            if ElementContext.layer(role: role, subrole: n.subrole) != nil {
+                add(n)
+                break
+            }
+            if role == "AXApplication" || role == "AXWindow" { break }
+            p = n.parent
+        }
+        return out
     }
 
     /// A dialog's title and the text in it (static texts, a bounded walk,
     /// never under a password field), for the gate: "Delete “Report 12”?
     /// This cannot be undone."
     static func dialogText(_ d: AXNode, title: String, maxNodes: Int = 80) -> String {
-        var texts: [String] = []
-        var stack = d.children.reversed() as [AXNode]
-        var seen = 0
-        while let n = stack.popLast(), seen < maxNodes {
-            seen += 1
-            let role = n.role
-            if isSecure(role: role, subrole: n.subrole) { continue }
-            if role == "AXStaticText", let v = n.value, !v.isEmpty { texts.append(v) }
-            stack.append(contentsOf: n.children.reversed())
-        }
-        return ElementContext.dialogText(title: title, texts: texts)
+        ElementContext.dialogText(of: d, title: title, maxNodes: maxNodes)
     }
 
     /// The focused element of the app AX may read (`app(target:bound:)`):

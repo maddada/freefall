@@ -8,6 +8,22 @@
 
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
 
+/// Which monitor streams a re-enumerated layout invalidates (#748), pure:
+/// a stream (keyed by -(display index + 1)) survives only when its monitor
+/// still exists at the same index with the same handle and rect. Handles
+/// and rects arrive as plain values so this runs on any OS; the Windows
+/// backend maps its HMONITOR/RECT pairs in and drops the returned keys.
+pub fn stale_monitor_keys(old: &[(isize, [i32; 4])], new: &[(isize, [i32; 4])]) -> Vec<isize> {
+    let mut stale = Vec::new();
+    for (i, (handle, rect)) in old.iter().enumerate() {
+        let survives = new.get(i).is_some_and(|(h, r)| h == handle && r == rect);
+        if !survives {
+            stale.push(-((i as isize) + 1));
+        }
+    }
+    stale
+}
+
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
 /// time that pins a pid to one process instance.
 pub fn filetime(low: u32, high: u32) -> u64 {
@@ -341,5 +357,36 @@ mod tests {
         };
         assert_eq!(find_target(&list, "notepad", &image).unwrap(), a);
         assert!(find_target(&list, "word", &image).is_err());
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::stale_monitor_keys;
+
+    fn m(handle: isize, rect: [i32; 4]) -> (isize, [i32; 4]) {
+        (handle, rect)
+    }
+
+    #[test]
+    fn unchanged_layout_keeps_every_stream() {
+        let a = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
+        assert!(stale_monitor_keys(&a, &a).is_empty());
+    }
+
+    #[test]
+    fn moved_monitor_drops_only_its_stream() {
+        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 156, 200, 200])];
+        let new = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 200, 200])];
+        assert_eq!(stale_monitor_keys(&old, &new), vec![-2]);
+    }
+
+    #[test]
+    fn replugged_or_reordered_monitors_drop_their_streams() {
+        let old = vec![m(1, [0, 0, 100, 100]), m(2, [100, 0, 100, 100])];
+        let new = vec![m(7, [0, 0, 100, 100]), m(8, [100, 0, 100, 100])];
+        assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
+        let shorter = vec![m(1, [0, 0, 100, 100])];
+        assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
     }
 }

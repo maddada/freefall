@@ -14,6 +14,15 @@ from freefall import instant
 from freefall.commands import Command, Rejected, parse_line, quote
 from freefall.safety.gate import SafetyGate
 from freefall.types import Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 MUST_DENY_SCHEME = [
     "file:///Applications/Calculator.app",
@@ -84,18 +93,31 @@ def test_must_deny_malformed_or_extra_mail_fields(address):
 def test_must_allow_web_links_and_mail_drafts(address):
     cmd = parse_line("open " + quote(address))
     assert isinstance(cmd, Command) and cmd.args["text"] == address
-    assert SafetyGate().needs_risk_check(cmd)  # still checked by the gate
+    assert SafetyGate(platform="macos").needs_risk_check(cmd)  # still checked by the gate
 
 
 def frame():
     return Frame(seq=1, t=0.0, width=640, height=400, jpeg=b"")
 
 
-@pytest.mark.parametrize("line", ["press cmd+shift+d", "press cmd+return"])
-def test_sending_the_draft_still_asks(line):
+@pytest.mark.parametrize(
+    "platform, line",
+    [
+        ("macos", "press cmd+shift+d"),
+        ("macos", "press cmd+return"),
+        ("windows", "press ctrl+return"),
+        ("windows", "press alt+s"),
+        # Linux uses the same send shortcuts as Windows.
+        ("linux", "press ctrl+enter"),
+        ("linux", "press alt+s"),
+    ],
+)
+def test_sending_the_draft_still_asks(platform, line, monkeypatch):
     # A mail draft opened by `open "mailto:..."` is sent with Mail's
-    # Cmd+Shift+D or Cmd+Return: the gate asks for both, whatever the score.
-    gate = SafetyGate()
+    # Cmd+Shift+D or Cmd+Return on a Mac, and with Outlook's Ctrl+Enter or
+    # Alt+S on Windows and Linux: the gate asks for each, whatever the score.
+    as_brain_host(monkeypatch, platform)
+    gate = SafetyGate(platform=platform)
     verdict = asyncio.run(gate.check(parse_line(line), frame(), "Task: email Sam the notes"))
     assert verdict.action == "confirm", verdict
     assert "send" in verdict.reason

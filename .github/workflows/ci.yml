@@ -150,6 +150,9 @@ jobs:
           python-version: "3.12"
       - name: System packages (virtual display, accessibility bus, GTK, PipeWire headers)
         run: |
+          # Nothing comes from the runner's preinstalled packages.microsoft.com
+          # source; drop it so an outage there cannot fail apt-get update.
+          { grep -rls 'packages\.microsoft\.com' /etc/apt/sources.list.d || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb at-spi2-core dbus dbus-x11 \
             python3-gi gir1.2-gtk-3.0 libpipewire-0.3-dev clang
@@ -274,17 +277,20 @@ jobs:
           allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, PSF-2.0, Python-2.0, Unicode-3.0, Unlicense, 0BSD, Zlib, CC0-1.0, IJG
           comment-summary-in-pr: never
 
-  # Build only, never published: needs the standalone Python archive and its
-  # SHA-256 as repository variables (FREEFALL_PY_URL, FREEFALL_PY_SHA256).
+  # Build only, never published. The bundled Python (python.org embeddable,
+  # signed by the PSF) is pinned with its SHA-256 in build-msi.ps1; the host
+  # Python that runs pip must be the same minor version (3.13).
   msi:
     name: msi
     runs-on: windows-latest
     timeout-minutes: 30
-    if: vars.FREEFALL_PY_URL != '' && vars.FREEFALL_PY_SHA256 != ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
       - name: Rust toolchain (pinned)
         shell: bash
         run: |
@@ -292,7 +298,4 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the MSI
         shell: pwsh
-        env:
-          PY_URL: ${{ vars.FREEFALL_PY_URL }}
-          PY_SHA256: ${{ vars.FREEFALL_PY_SHA256 }}
-        run: clients/windows/packaging/build-msi.ps1 -PythonUrl "$env:PY_URL" -PythonSha256 "$env:PY_SHA256"
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python

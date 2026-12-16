@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
@@ -6,6 +7,28 @@ from io import BytesIO, TextIOWrapper
 import pytest
 
 from freefall.cli import main
+from freefall.telemetry import read_run
+from test_routines import app
+
+
+def test_replay_instant_commands_without_their_arguments(tmp_path, monkeypatch, capsys):
+    async def run():
+        async with app(tmp_path, monkeypatch) as client:
+            await client.ask("type private words")
+            client.reply = {"ok": False, "error": "private failure"}
+            await client.ask("scroll down")
+            return client.session.telemetry.path, client.data("clock.report")
+
+    path, reports = asyncio.run(run())
+    events = read_run(path)
+    timings = [e for e in events if e["type"] == "timing"]
+    assert [e["command"] for e in timings] == ["type", "scroll"]
+    assert [e["clocks"]["dispatch"] for e in timings] == [r["disp"] for r in reports]
+    assert all(e["clocks"][k] is None for e in timings for k in ("transport", "inference", "line"))
+    assert "private" not in path.read_text(encoding="utf-8")
+    assert main(["replay", str(path)]) == 0
+    output = capsys.readouterr().out
+    assert "done: type" in output and "stopped: scroll" in output and "disp" in output
 
 
 def test_replay_selects_latest_app_session_by_modification_time(tmp_path, capsys):

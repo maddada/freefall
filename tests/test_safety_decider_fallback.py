@@ -26,6 +26,14 @@ from freefall.commands import parse_line
 from freefall.decide.base import Answer
 from freefall.decide.fake import FakeDecider
 from freefall.safety.gate import SafetyGate, normalized_score
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
 
 
 class _StubDecider:
@@ -43,7 +51,7 @@ def risk(score, name="risk"):
 
 
 def check(answers, line="click 500 300", task="Task: open the weather app"):
-    return asyncio.run(SafetyGate(_StubDecider(answers)).check(parse_line(line), None, task))
+    return asyncio.run(SafetyGate(_StubDecider(answers), platform="macos").check(parse_line(line), None, task))
 
 
 # ------------------------------------------------ public #245, adapted to holes 5, 6 and 8
@@ -110,7 +118,7 @@ def test_hole_8_no_score_from_the_offline_check_asks():
         async def decide(self, questions, *, text="", images=(), state=None):
             return []
 
-    gate = SafetyGate(None)  # no decider: the offline check answers
+    gate = SafetyGate(None, platform="macos")  # no decider: the offline check answers
     gate.fallback = Mute()
     v = asyncio.run(gate.check(parse_line("click 500 300"), None, "Task: open the weather app"))
     assert v.action == "confirm" and v.risk is None
@@ -125,12 +133,17 @@ def test_a_failing_decider_still_falls_back_to_the_offline_check():
         async def decide(self, questions, **kw):
             raise RuntimeError("down")
 
-    v = asyncio.run(SafetyGate(Broken()).check(parse_line("click 500 300"), None, "Task: open the weather app"))
+    v = asyncio.run(
+        SafetyGate(Broken(), platform="macos").check(parse_line("click 500 300"), None, "Task: open the weather app")
+    )
     assert v.action == "allow" and v.backend == "local (decider failed: RuntimeError)"
 
 
 def test_a_normal_low_score_still_runs():
-    assert asyncio.run(SafetyGate(FakeDecider({"risk": 1})).check(parse_line("click 5 5"))).action == "allow"
+    assert (
+        asyncio.run(SafetyGate(FakeDecider({"risk": 1}), platform="macos").check(parse_line("click 5 5"))).action
+        == "allow"
+    )
 
 
 # ------------------------------------------------ a text-only decider (nemotron)
@@ -141,12 +154,12 @@ class _TextOnlyDecider(_StubDecider):
 def test_text_only_decider_never_scores_below_the_offline_check():
     # Nemotron Decision cannot see what a pixel click lands on: live it scored
     # `click 812 640` in "reply to Bob" 0.03, which would have run unasked.
-    gate = SafetyGate(_TextOnlyDecider([risk(0)]))
+    gate = SafetyGate(_TextOnlyDecider([risk(0)]), platform="macos")
     v = asyncio.run(gate.check(parse_line("click 812 640"), None, "Task: reply to Bob that I'm coming at 8"))
     assert v.action == "confirm"
 
 
 def test_text_only_decider_can_raise_risk_over_the_offline_check():
-    gate = SafetyGate(_TextOnlyDecider([risk(4)]))
+    gate = SafetyGate(_TextOnlyDecider([risk(4)]), platform="macos")
     v = asyncio.run(gate.check(parse_line("click 500 300"), None, "Task: open the weather app"))
     assert v.action == "confirm" and v.backend == "stub"

@@ -52,7 +52,8 @@ class Hub:
             return
         s = Session(self.cfg, ws)
         try:
-            raw = await asyncio.wait_for(ws.recv(), 10)
+            async with asyncio.timeout(10):
+                raw = await ws.recv()
             if not isinstance(raw, str):
                 raise ValueError
             first = json.loads(raw)
@@ -95,7 +96,9 @@ class Hub:
 
     async def control(self, reader, writer, *, token=None):
         try:
-            req = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            async with asyncio.timeout(5):
+                line = await reader.readline()
+            req = json.loads(line)
             if token is not None:  # Windows loopback port: anyone local can connect
                 presented = req.pop("token", None) if isinstance(req, dict) else None
                 if not isinstance(presented, str) or not hmac.compare_digest(presented, token):

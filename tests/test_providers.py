@@ -309,6 +309,90 @@ def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     assert cfg.base_url("x") == "http://192.168.1.10:11434/v1"
 
 
+@pytest.fixture(params=["gemini", "gemini-computer-use"])
+def gemini_provider(request, monkeypatch):
+    return get_provider(f"{request.param}:gemini-4-neon", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
+
+
+def gemini_reply(*chunks):
+    return sse([{"candidates": [{"content": {"parts": [{"text": text} for text in chunks]}}]}])
+
+
+@pytest.mark.parametrize("status", [200, 429, 502])
+def test_gemini_does_not_retry_http_400_in_error_text(mock, gemini_provider, status):
+    def handler(request):
+        if len(seen) > 1:
+            return gemini_reply("ready")  # A spurious retry would hide the original failure.
+        message = "HTTP 400 from an earlier request"
+        if status == 200:
+            return sse([{"error": {"status": message}}])
+        return httpx.Response(status, json={"error": {"message": message}})
+
+    seen = mock(handler)
+    with pytest.raises(ProviderError, match="HTTP 400 from an earlier request"):
+        collect(gemini_provider)
+    assert len(seen) == 1
+    assert collect(gemini_provider)
+    assert seen[1].content == seen[0].content
+
+
+@pytest.mark.parametrize("failure", [ProviderError, asyncio.CancelledError])
+def test_gemini_failed_fallback_keeps_thinking_for_the_next_turn(mock, gemini_provider, failure):
+    def handler(request):
+        if len(seen) == 2 and failure is asyncio.CancelledError:
+            raise asyncio.CancelledError
+        if len(seen) <= 2:
+            return httpx.Response(400, json={"error": {"message": "Invalid request"}})
+        return gemini_reply("ready")
+
+    seen = mock(handler)
+    with pytest.raises(failure):
+        collect(gemini_provider)
+    assert len(seen) == 2
+
+    assert collect(gemini_provider)
+    assert len(seen) == 3
+    assert seen[2].content == seen[0].content
+
+
+def test_gemini_blank_retry_does_not_disable_thinking(mock, gemini_provider):
+    replies = iter([httpx.Response(400), gemini_reply(" ", "\t\n"), gemini_reply("ready")])
+    seen = mock(lambda request: next(replies))
+
+    assert not "".join(collect(gemini_provider)).strip()
+    assert len(seen) == 2
+    assert collect(gemini_provider)
+    assert seen[2].content == seen[0].content
+
+
+def test_gemini_reuses_encoded_frames_only_within_a_retry(mock, monkeypatch, gemini_provider):
+    encoded = []
+    encode = Frame.b64
+
+    def count(frame):
+        encoded.append(frame)
+        return encode(frame)
+
+    def handler(request):
+        if "thinkingConfig" in json.loads(request.content)["generationConfig"]:
+            return httpx.Response(400, json={"error": {"message": "Request contains an invalid argument."}})
+        return gemini_reply(" ", "ready")
+
+    monkeypatch.setattr(Frame, "b64", count)
+    seen = mock(handler)
+    assert collect(gemini_provider)
+    assert len(seen) == 2
+    assert encoded == [FRAME]
+    initial, retry = (json.loads(request.content) for request in seen)
+    del initial["generationConfig"]["thinkingConfig"]
+    assert retry == initial
+
+    assert collect(gemini_provider)
+    assert len(seen) == 3
+    assert seen[2].content == seen[1].content
+    assert encoded == [FRAME, FRAME]
+
+
 def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     from freefall.providers.gemini import default_thinking
 

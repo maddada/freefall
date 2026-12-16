@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from ..commands import model_space
 from ..config import _is_loopback
-from ..redact import redact
+from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -104,7 +104,7 @@ class OpenAICompatibleProvider:
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact(msg)[:200]}")
+                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
                 text = (choice.get("delta") or {}).get("content")
                 if text:

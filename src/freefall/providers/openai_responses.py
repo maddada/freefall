@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 import httpx
 
+from ._http import _safe_error_text
 from .base import Frame, Message, ProviderError, StreamTiming
 
 
@@ -58,8 +59,13 @@ class OpenAIResponses:
                 json=body,
             ) as response:
                 self.timing.mark_headers()
+                host = httpx.URL(self.base_url).host
                 if not response.is_success:
-                    raise ProviderError(f"OpenAI Responses: HTTP {response.status_code}")
+                    # The body says why (invalid_api_key, model_not_found,
+                    # rate_limit_exceeded); keys are scrubbed from it.
+                    reason = _safe_error_text(await response.aread(), limit=200)
+                    raise ProviderError(f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""))
+                saw_event = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -67,8 +73,12 @@ class OpenAIResponses:
                     if data == "[DONE]":
                         self.timing.mark_done()
                         return
-                    event = json.loads(data)
-                    kind = event["type"]
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        raise ProviderError(f"{host} sent a reply that is not valid JSON") from None
+                    saw_event = True
+                    kind = event.get("type") if isinstance(event, dict) else None
                     if kind == "response.output_text.delta":
                         self.timing.mark_token()
                         yield event["delta"]
@@ -84,8 +94,23 @@ class OpenAIResponses:
                         "response.incomplete",
                         "response.refusal.done",
                     ):
-                        raise ProviderError(f"OpenAI Responses: {kind}")
+                        raise ProviderError(f"OpenAI Responses: {kind}" + _event_reason(event))
+                if not saw_event:
+                    kind = response.headers.get("content-type", "").split(";")[0] or "no content type"
+                    raise ProviderError(f"{host} sent no stream events (reply type {kind})")
                 raise ProviderError("Responses stream ended prematurely")
+
+
+def _event_reason(event: dict) -> str:
+    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+    err = event.get("error")
+    if not isinstance(err, dict):
+        response = event.get("response")
+        err = response.get("error") or response.get("incomplete_details") if isinstance(response, dict) else None
+    if not isinstance(err, dict):
+        return ""
+    text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)
+    return f": {text}" if text else ""
 
 
 def create(model, config):

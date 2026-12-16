@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import AsyncIterator, Sequence
 
+from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -55,6 +56,15 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
     return payload
 
 
+def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
+    """Retry a bad request once, reusing the frames encoded for this turn."""
+    # Only the prefix comes from the HTTP status. The error body or an SSE
+    # error on a successful response can also mention "HTTP 400".
+    if not str(exc).startswith("HTTP 400 from "):
+        return False
+    return payload["generationConfig"].pop("thinkingConfig", None) is not None
+
+
 class GeminiProvider:
     supports_images = True
     supports_audio_in = True  # via inline audio parts; the MVP streams text only
@@ -83,33 +93,42 @@ class GeminiProvider:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
+        self.timing = StreamTiming()
+        payload = build_payload(messages, images, max_tokens, self.thinking)
+        retried = False
         while True:
-            self.timing = StreamTiming()
-            payload = build_payload(messages, images, max_tokens, self.thinking)
             yielded = False
             try:
                 async for ev in sse_json(
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
                 ):
                     if "error" in ev:
-                        raise ProviderError(f"Gemini error: {ev['error'].get('status', 'unknown')}")
+                        err = ev["error"] if isinstance(ev["error"], dict) else {}
+                        status = err.get("status", "unknown")
+                        detail = redact_provider_text(str(err.get("message") or ""))[:200]
+                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")
                             if text and not part.get("thought"):
                                 self.timing.mark_token()
-                                yielded = True
+                                # Any output rules out retrying the first request.
+                                # Only a nonblank reply confirms the fallback.
+                                if not yielded:
+                                    yielded = not retried or not text.isspace()
                                 yield text
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
             except ProviderError as exc:
-                # Some models reject a thinking setting with HTTP 400; drop it once and retry.
-                if self.thinking and not yielded and "HTTP 400" in str(exc):
-                    self.thinking = None
+                if not yielded and _drop_thinking_for_retry(payload, exc):
+                    retried = True
+                    self.timing = StreamTiming()
                     continue
                 raise
+            if retried and yielded:
+                self.thinking = None
             self.timing.mark_done()
             return
 

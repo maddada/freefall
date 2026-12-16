@@ -26,6 +26,15 @@ from freefall.decide.base import Answer, MalformedDecision, Question
 from freefall.decide.jev import JevDecider
 from freefall.decide.nemotron import MODEL, NemotronDecider
 from freefall.safety.gate import SafetyGate, Verdict
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 SECRET = "sk-" + "nemotron" * 4  # built at runtime: not a real key, and no scanner hit
 QUESTIONS = [
@@ -85,7 +94,9 @@ def test_gate_verdict_has_the_same_shape_as_with_jev():
     def verdict(decider):
         with server(reply):
             return asyncio.run(
-                SafetyGate(decider).check(parse_line("click 500 300"), None, "Task: open the weather app")
+                SafetyGate(decider, platform="macos").check(
+                    parse_line("click 500 300"), None, "Task: open the weather app"
+                )
             )
 
     nemo, jev = verdict(NemotronDecider()), verdict(JevDecider(api_key="test"))
@@ -134,9 +145,9 @@ def test_gate_asks_on_bad_output(reply):
     # A neutral click the offline check alone would allow: a malformed reply
     # must not fall back to it, and must never read as "no risk".
     cmd, task = parse_line("click 500 300"), "Task: open the weather app"
-    assert asyncio.run(SafetyGate().check(cmd, None, task)).action == "allow"
+    assert asyncio.run(SafetyGate(platform="macos").check(cmd, None, task)).action == "allow"
     with server(reply):
-        v = asyncio.run(SafetyGate(NemotronDecider()).check(cmd, None, task))
+        v = asyncio.run(SafetyGate(NemotronDecider(), platform="macos").check(cmd, None, task))
     assert v.action == "confirm" and v.risk is None
     assert v.backend.startswith(f"nemotron:{MODEL} (malformed reply)")
 
@@ -157,7 +168,9 @@ def test_an_unreachable_server_is_a_failed_decider_like_any_other():
 
     with server(refuse):
         v = asyncio.run(
-            SafetyGate(NemotronDecider()).check(parse_line("click 500 300"), None, "Task: send the payment")
+            SafetyGate(NemotronDecider(), platform="macos").check(
+                parse_line("click 500 300"), None, "Task: send the payment"
+            )
         )
     assert v.action == "confirm" and v.backend == "local (decider failed: ConnectError)"
 
@@ -172,7 +185,9 @@ def test_no_key_is_sent_and_nothing_leaks(monkeypatch, caplog, capsys):
     with server(echo, seen), pytest.raises(MalformedDecision) as err:
         asyncio.run(NemotronDecider(base_url="http://127.0.0.1:18004/v1").decide([QUESTIONS[2]], text="hi"))
     with server(echo):
-        v = asyncio.run(SafetyGate(NemotronDecider()).check(parse_line("click 500 300"), None, "Task: x"))
+        v = asyncio.run(
+            SafetyGate(NemotronDecider(), platform="macos").check(parse_line("click 500 300"), None, "Task: x")
+        )
     request = seen[0]
     assert "authorization" not in request.headers and "x-api-key" not in request.headers
     assert SECRET not in request.content.decode()

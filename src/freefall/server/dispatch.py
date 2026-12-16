@@ -10,11 +10,12 @@ from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import Brain
+from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
-from ..safety.gate import MODIFIER_KEYS, SafetyGate
+from ..act.keys import normalize_key
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
@@ -76,6 +77,16 @@ def stale(cmd, frame, latest, now):
     return pixels(frame) != pixels(latest)
 
 
+def _reported_name(name: str) -> str:
+    """A client's held-key name as the gate names it: mouse_left -> mouse,
+    ctrl -> control, alt -> option, win -> cmd, rightctrl -> control. A name
+    normalize_key does not know stays as sent, lowercased."""
+    k = name.strip().lower()
+    if k.startswith("mouse"):
+        return "mouse"
+    return _unside(normalize_key(k) or k)
+
+
 class WireGate(SafetyGate):
     def __init__(self, session, decider):
         self.s = session
@@ -101,12 +112,15 @@ class WireGate(SafetyGate):
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
-        gate names them (mouse_left is the mouse). A report the gate cannot
-        read counts as every modifier held."""
+        gate names them (mouse_left is the mouse). The Windows and Linux
+        clients send ctrl, alt and win, the gate's rules say control, option
+        and cmd, so each name goes through normalize_key and loses its side
+        (rightctrl is control). A report the gate cannot read counts as every
+        modifier held."""
         names = self.s.state.get("held") or []
         if not isinstance(names, list) or not all(isinstance(k, str) for k in names):
             return set(MODIFIER_KEYS)
-        return {"mouse" if k.startswith("mouse") else k for k in names}
+        return {_reported_name(k) for k in names}
 
     # The gate's own held set holds only keys it approved; the client
     # reports what is really down. After a desync (a reconnect with cmd
@@ -207,6 +221,9 @@ class WireSink(Executor):
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
         self.clipboard_said = False
+        # The brain's stop check (SessionBrain sets it): asked again after the
+        # last await before a line is posted.
+        self.stopping = lambda: False
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -257,6 +274,9 @@ class WireSink(Executor):
                 item["ax_only"] = True
         decided = s.clock.now()
         await s.label("Working")
+        if self.stopping():
+            # A stop or interrupt landed while the label went out: post nothing.
+            return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
@@ -283,7 +303,13 @@ class WireSink(Executor):
         client_t = (
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
         )
-        return ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+        result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+        observed = reply.get("observed")
+        if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
+            display = observed.get("opened_app")
+            if isinstance(display, str) and display.isprintable() and len(display) <= 256:
+                result.opened_app = display
+        return result
 
 
 # Client refusals the planner can work around. Nothing was posted for any of
@@ -299,6 +325,9 @@ RECOVERY_HINTS = {
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    "background_focus": "focusing that element would bring its app to the front, which Background mode never "
+    "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
+    "and ask the user to switch to Drive mode.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -332,6 +361,11 @@ class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if isinstance(self.executor, WireSink):
+            self.executor.stopping = self._stopping
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -386,12 +420,12 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
-    async def _dispatch(self, cmd, timing, frame, assessment=None):
+    async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
             # Guide mode refuses acting lines before they get a command id.
-            return await Brain._dispatch(self, cmd, timing, frame, assessment)
+            return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
             self._not_run(cmd)
@@ -400,6 +434,8 @@ class SessionBrain(Brain):
             return
         if self.refuses_draw(cmd, timing, assessment):
             return  # over a limit or not drawable on this client: no command id, the run goes on
+        if self.skips_past_stroke_limit(cmd, timing, assessment):
+            return  # past this turn's mouse-drawing limit: no command id, the run goes on next turn
         if not s.local:
             self.executor.held.keys = list(s.state.get("held", []))
         s.serial += 1
@@ -414,7 +450,7 @@ class SessionBrain(Brain):
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
         try:
-            await super()._dispatch(cmd, timing, frame, assessment)
+            await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,
@@ -424,8 +460,11 @@ class SessionBrain(Brain):
                     await s.emit("computer.safety.finished", cmd_id=cmd_id, withdrawn=True)
         timing.extra["cmd_id"] = s.cmd_id
         await self.report(timing)
-        if timing.extra.get("repeat_skipped"):
-            return  # The repeat guard skips this line. A different action may follow.
+        if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
+            # The repeat guard skipped it, or a stop landed while it was gated
+            # and it was never sent: the stop or interrupt already in force
+            # decides what happens next.
+            return
         error = timing.extra.get("error")
         if error and cmd.verb in draw.ALL_DRAW_VERBS:
             # A drawing the client could not show (over a password field, too

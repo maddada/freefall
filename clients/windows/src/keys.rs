@@ -18,6 +18,8 @@ use freefall_client_core::plan::{Held, PlannedEvent};
 pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 pub const KEYEVENTF_UNICODE: u32 = 0x0004;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
 pub const MOUSEEVENTF_MOVE: u32 = 0x0001;
 pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
@@ -136,6 +138,29 @@ pub fn absolute(point: f64, origin: i32, size: i32) -> Result<i32, String> {
 
 pub fn utf16_units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
+}
+
+/// One piece of typed text: a virtual key, or a UTF-16 unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typed {
+    Key(u16),
+    Unit(u16),
+}
+
+/// Typed text as Windows should receive it: line breaks as VK_RETURN (CRLF
+/// is one) and tabs as VK_TAB, since most controls ignore a raw LF or TAB
+/// unit; every other character as its UTF-16 units, surrogate pairs included.
+pub fn typed(text: &str) -> Vec<Typed> {
+    let mut out = Vec::new();
+    let mut buf = [0u16; 2];
+    for ch in text.replace("\r\n", "\n").chars() {
+        match ch {
+            '\n' | '\r' => out.push(Typed::Key(VK_RETURN)),
+            '\t' => out.push(Typed::Key(VK_TAB)),
+            _ => out.extend(ch.encode_utf16(&mut buf).iter().map(|&u| Typed::Unit(u))),
+        }
+    }
+    out
 }
 
 /// One SendInput INPUT record, before it becomes the Win32 struct.
@@ -428,16 +453,17 @@ pub fn records_with(
             PlannedEvent::Unicode { text } => {
                 // UTF-16 units straight to the window: the clipboard and the
                 // user's layout stay untouched; surrogate pairs included.
-                for unit in utf16_units(text) {
+                // Line breaks and tabs go as Return and Tab keys (keys::typed).
+                for piece in typed(text) {
+                    let (vk, scan, flags) = match piece {
+                        Typed::Key(vk) => (vk, 0, 0),
+                        Typed::Unit(unit) => (0, unit, KEYEVENTF_UNICODE),
+                    };
+                    out.push(Record::Key { vk, scan, flags });
                     out.push(Record::Key {
-                        vk: 0,
-                        scan: unit,
-                        flags: KEYEVENTF_UNICODE,
-                    });
-                    out.push(Record::Key {
-                        vk: 0,
-                        scan: unit,
-                        flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        vk,
+                        scan,
+                        flags: flags | KEYEVENTF_KEYUP,
                     });
                 }
             }
@@ -769,6 +795,38 @@ mod tests {
                 false
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn unicode_newlines_and_tabs_emit_virtual_keys() {
+        let got = records(
+            &[PlannedEvent::Unicode {
+                text: "a\r\nb\tc".into(),
+            }],
+            [0, 0, 1920, 1080],
+        )
+        .unwrap();
+        let key = |vk, flags| Record::Key { vk, scan: 0, flags };
+        let unit = |c: u8, flags| Record::Key {
+            vk: 0,
+            scan: c as u16,
+            flags: KEYEVENTF_UNICODE | flags,
+        };
+        assert_eq!(
+            got,
+            vec![
+                unit(b'a', 0),
+                unit(b'a', KEYEVENTF_KEYUP),
+                key(VK_RETURN, 0),
+                key(VK_RETURN, KEYEVENTF_KEYUP),
+                unit(b'b', 0),
+                unit(b'b', KEYEVENTF_KEYUP),
+                key(VK_TAB, 0),
+                key(VK_TAB, KEYEVENTF_KEYUP),
+                unit(b'c', 0),
+                unit(b'c', KEYEVENTF_KEYUP),
+            ]
         );
     }
 }

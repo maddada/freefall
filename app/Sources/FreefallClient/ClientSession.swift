@@ -156,6 +156,7 @@ public final class ClientSession {
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastRanCmd: String?  // cmd_id of the last command this client finished
+    var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
 
@@ -659,6 +660,7 @@ public final class ClientSession {
         case EventType.sessionCreated:
             if let c = try? env.payload(SessionCreated.self) {
                 sessionID = c.session
+                seenCmds.reset()  // a new session numbers its commands from 1 again
                 events.connected(c)
             }
         case EventType.labelUpdated:
@@ -676,7 +678,14 @@ public final class ClientSession {
         case EventType.commands:
             guard !takeoverPending else { return }  // old commands may still be in flight
             if let c = try? env.payload(CommandsEvent.self) {
-                queue += c.cmds.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
+                // A command delivered again never runs twice; the brain
+                // already has (or will get) the first run's result.
+                let fresh = c.cmds.filter { cmd in
+                    if seenCmds.take(cmd.cmd_id) { return true }
+                    events.log("cmd \(cmd.cmd_id): delivered again, not run")
+                    return false
+                }
+                queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
                 pump()
             }
         case EventType.safetyStarted, EventType.safetyFinished:
@@ -686,7 +695,7 @@ public final class ClientSession {
                 // Blocked, or allowed and then not sent after all (stale target,
                 // repeat guard): no click comes, so the Drop goes back now.
                 if s.outcome == "block" || s.withdrawn == true { overlay?.model.cancelPreview() }
-                if s.outcome == "block" { overlay?.model.showError(s.reason.map { String($0.prefix(40)) } ?? "Blocked for safety") }
+                if s.outcome == "block" { overlay?.model.showError(s.reason ?? "Blocked for safety") }  // showError fits it in 40
             }
         case EventType.confirmRequest:
             guard !takeoverPending else { return }
@@ -726,7 +735,8 @@ public final class ClientSession {
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
-                overlay?.model.showError(e.message)
+                // A plain line that fits; the app puts the whole reason in the answer card.
+                overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
                 events.error(e)
             }
         default:

@@ -65,8 +65,18 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         r"\1" + MARK,
     ),
-    # ?key=... &api_key=... &access_token=...
-    (re.compile(r"([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret)=)[^&\s\"'<>]+", re.I), r"\1" + MARK),
+    # ?key=... &api_key=... &access_token=..., and the signature of a signed
+    # URL (?sig=... in Azure SAS, X-Amz-Signature / X-Goog-Signature): anyone
+    # holding a signed URL can use it until it expires.
+    (
+        re.compile(
+            r"([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret|sig|signature"
+            r"|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential)=)"
+            r"[^&\s\"'<>]+",
+            re.I,
+        ),
+        r"\1" + MARK,
+    ),
     # api-key: ..., x-api-key=..., "api_key": "...", Authorization: <raw token>
     (
         re.compile(
@@ -76,8 +86,21 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         r"\1" + MARK,
     ),
+    # Signature=... outside a query (AWS SigV4 "Authorization: ... Signature=<hex>"
+    # quoted in a message), and Azure connection-string secrets: AccountKey=,
+    # SharedAccessKey=, SharedAccessSignature=. Base64 values hold "/", "+" and
+    # "=", so the value runs to the next separator, not the next non-word.
+    (
+        re.compile(
+            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)\"?\s*=\s*\"?)[^\s\"',;&}]{6,}",
+            re.I,
+        ),
+        r"\1" + MARK,
+    ),
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
+    # Slack tokens: xoxb- (bot), xoxp- (user), xoxa-, xoxo-, xoxs-, xoxr-
+    (re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
     # Vercel AI Gateway keys
     (re.compile(r"\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
     # Google API keys
@@ -149,3 +172,174 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     for pattern, repl in _PATTERNS:
         text = pattern.sub(repl, text)
     return text
+
+
+# A run of key characters, or one with a "****" mask in it (a server echoing
+# part of a key: "gsk_ab12****************wxyz"). "+", "/" and "=" belong to
+# the run too: a base64 secret (an Azure AccountKey, an AWS secret key) must be
+# scrubbed whole, not in pieces around each "/" with half of it left visible.
+_KEYISH_RUN = re.compile(r"(?<![A-Za-z0-9_\-*+/=])[A-Za-z0-9_\-*+/=]{12,}(?![A-Za-z0-9_\-*+/=])")
+_LONG_PIECE = 16  # a key's random part; model ids, UUIDs and dates split shorter
+_BASE64_MIN = 20  # alphanumerics in a base64 secret (AWS: 40, Azure AccountKey: 86)
+
+# Ids a user quotes to a provider's support: never secrets, always kept.
+# OpenAI and Anthropic request ids (req_...), OpenRouter generation ids (gen-...).
+_SUPPORT_ID = re.compile(r"(?:req_|gen-)[A-Za-z0-9]", re.I)
+# A value right after one of these labels is a request or trace id (cf-ray
+# "8f1a2b3c4d5e6f70-CDG", a 32-hex trace id), however random it looks.
+_ID_LABEL = re.compile(
+    r"\b(?:request[\s_-]?id|cf[\s_-]?ray|trace[\s_-]?id|trace|correlation[\s_-]?id)"
+    r"[\"']?\s*(?:[:=]|is)?\s*[\"'`(]?\s*$",
+    re.I,
+)
+
+
+def _looks_random(piece: str) -> bool:
+    """A piece of a token (between "-", "_" and "*") that looks like the random
+    part of a key: long, letters and digits mixed, many distinct characters.
+    Words, numbers, dates, UUID groups and model-id parts never are."""
+    if len(piece) < _LONG_PIECE:
+        return False
+    digits = sum(c.isdigit() for c in piece)
+    letters = sum(c.isalpha() for c in piece)
+    return digits >= 2 and letters >= 2 and len(set(piece)) >= 10
+
+
+def _looks_base64(run: str) -> bool:
+    """A run with "+", "/" or "=" that reads as one base64 secret: its letters
+    and digits together look random, and the kind of character (lower, upper,
+    digit) changes often, as it does in random base64 (about every other
+    character) and not in a path of words ("/v1beta/models/gemini-2/x")."""
+    compact = "".join(c for c in run if c.isalnum())
+    if len(compact) < _BASE64_MIN or not _looks_random(compact):
+        return False
+    kinds = ["d" if c.isdigit() else "u" if c.isupper() else "l" for c in compact]
+    switches = sum(a != b for a, b in zip(kinds, kinds[1:]))
+    return switches >= 0.3 * len(compact)
+
+
+def _is_support_id(match: re.Match[str]) -> bool:
+    run = match.group(0)
+    if _SUPPORT_ID.match(run):
+        return True
+    before = match.string[max(0, match.start() - 40) : match.start()]
+    return bool(_ID_LABEL.search(before))
+
+
+def _scrub_keyish(match: re.Match[str]) -> str:
+    run = match.group(0)
+    if _is_support_id(match):
+        return run
+    if "****" in run and re.search(r"[A-Za-z0-9]", run):
+        return MARK  # a masked key: what is left of it still identifies it
+    if any(_looks_random(p) for p in re.split(r"[-_*+/=]", run)):
+        return MARK
+    if any(c in run for c in "+/=") and _looks_base64(run):
+        return MARK
+    return run
+
+
+def scrub_long_tokens(text: str) -> str:
+    """`text` with key-like tokens of no known shape scrubbed: a run of
+    letters, digits, "-" and "_" holding a long random-looking piece, a base64
+    secret (with "+", "/" or "="), or a key with a "****" mask. Request and
+    trace ids a user needs for support (req_..., gen-..., the value after
+    "request id", "cf-ray" or "trace id") are kept. For text a provider wrote about a failed call, where a
+    key the patterns in `redact` do not know may be echoed whole or in part;
+    words, paths, hosts, model ids and UUIDs are left as they are."""
+    if not text:
+        return text
+    return _KEYISH_RUN.sub(_scrub_keyish, text[:MAX_SCAN])
+
+
+def redact_provider_text(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
+    """`redact`, then `scrub_long_tokens`: for a provider's error message."""
+    return scrub_long_tokens(redact(text, extra))
+
+
+# A URL runs to the next space or quote. Parentheses belong to it ("/v1/x(y)"
+# is one path) except the closing ones it did not open, which close the text
+# around it: "(see https://h/x)" keeps its ")".
+_URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>]+")
+
+
+def _url_end(url: str) -> int:
+    """Where `url` (as _URL matched it) really ends: at a ")" that closes a
+    parenthesis opened before the URL, at a "(" the URL never closes (it
+    starts the text after the URL: "https://h/v1(retry 2)"), at a "(" or
+    ")" in the host, and before trailing sentence punctuation."""
+    end = len(url)
+    # A host never holds "(" or ")": "https://h:8443(proxy)" ends at the "(".
+    host_start = url.find("://") + 3
+    host_end = min((j for j in (url.find(c, host_start) for c in "/?#") if j >= 0), default=end)
+    paren = min((j for j in (url.find(c, host_start, host_end) for c in "()") if j >= 0), default=-1)
+    if paren >= 0:
+        end = paren
+    open_at: list[int] = []
+    for i, ch in enumerate(url[:end]):
+        if ch == "(":
+            open_at.append(i)
+        elif ch == ")":
+            if open_at:
+                open_at.pop()
+            else:  # closes a "(" before the URL: the URL ends here
+                end = i
+                break
+    if open_at and open_at[0] < end:
+        end = open_at[0]
+    while end and url[end - 1] in ".,;:!?":
+        end -= 1
+    return end
+
+
+def _url_origin(match: re.Match[str]) -> str:
+    """A URL cut to scheme://host[:port]: no user, password, path or query.
+    Text after the URL's real end (a ")" it did not open) is kept as is."""
+    from urllib.parse import urlsplit
+
+    whole = match.group(0)
+    end = _url_end(whole)
+    url, tail = whole[:end], whole[end:]
+    if tail:
+        # The tail is outside the URL but may hold another one after a ")".
+        tail = _URL.sub(_url_origin, tail) if "://" in tail else tail
+    scheme_end = url.find("://")
+    at = url.rfind("@")
+    if at > scheme_end:  # user:password@ (already scrubbed by redact) is dropped
+        url = url[: scheme_end + 3] + url[at + 1 :]
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "[url]" + tail
+    if not host:
+        return "[url]" + tail
+    rest = "/…" if parts.path.strip("/") or parts.query or parts.fragment else ""
+    return f"{parts.scheme}://{host}{f':{port}' if port else ''}{rest}{tail}"
+
+
+def error_text(exc: BaseException, limit: int = 300) -> str:
+    """One line that names what went wrong in `exc`, safe to show and log.
+
+    Keys, proxy passwords and token shapes are scrubbed (`redact`) before the
+    text is cut, so a key is never left half visible at the limit; every URL is
+    cut to its scheme and host, so a path or query that carries a key never
+    shows; a network error that names no host gets the host it was talking to;
+    a reply that was not JSON says so. Line breaks become spaces."""
+    name = type(exc).__name__
+    detail = str(exc).strip()
+    if name == "JSONDecodeError":
+        detail = f"the reply was not valid JSON ({detail})"
+    try:  # httpx errors carry the request; .request raises when it has none
+        request = getattr(exc, "request", None)
+    except RuntimeError:
+        request = None
+    url = getattr(request, "url", None)
+    host = getattr(url, "host", None) if url is not None else None
+    # A ProviderError's message is written to be shown as is.
+    text = detail if name == "ProviderError" and detail else f"{name}: {detail}" if detail else name
+    if host and host not in detail:
+        text += f" ({host})"
+    text = _URL.sub(_url_origin, redact(text))
+    return " ".join(text.split())[:limit]

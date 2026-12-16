@@ -3,7 +3,9 @@ import SwiftUI
 
 // FixtureApp: a tiny, deterministic target for Freefall's input tests.
 // A search field, a Search button, a result label, and a Send button that asks
-// for confirmation. Every control has an accessibility identifier so tests can
+// for confirmation. An Archive button, a More popover (with its own Archive
+// and a password field) and an Actions menu test transient targets; set
+// FIXTURE_SCENARIO=popover or menu to open one at launch. Every control has an accessibility identifier so tests can
 // read state back through AX. It never activates itself, so tests can prove
 // that input reaches it while another app stays frontmost.
 
@@ -15,6 +17,9 @@ final class FixtureModel: ObservableObject {
     @Published var searches = 0
     @Published var results: [String] = []
     @Published var opened = "Nothing opened"
+    @Published var showMore = false  // the More popover
+    @Published var showMenu = false  // the Actions menu
+    @Published var passcode = ""
 
     func search() {
         searches += 1
@@ -22,6 +27,54 @@ final class FixtureModel: ObservableObject {
         results = query.isEmpty ? [] : (1...3).map { "\(query) result \($0)" }
         opened = "Nothing opened"
     }
+}
+
+/// A menu drawn inside the window, the way web pages (role="menu") and
+/// Electron apps draw theirs: AX role AXMenu with AXMenuItem children. Unlike
+/// a native NSMenu it runs no tracking loop, so it opens in an inactive app
+/// and never takes the user's keyboard or pointer.
+struct InlineMenu: NSViewRepresentable {
+    let items: [(String, String)]
+    let picked: (String) -> Void
+
+    final class MenuView: NSView {
+        override func isAccessibilityElement() -> Bool { true }
+        override func accessibilityRole() -> NSAccessibility.Role? { .menu }
+        override func accessibilityLabel() -> String? { "Actions" }
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.windowBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+            NSColor.separatorColor.setStroke()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6).stroke()
+        }
+    }
+
+    final class ItemButton: NSButton {
+        override func accessibilityRole() -> NSAccessibility.Role? { .menuItem }
+    }
+
+    final class Target: NSObject {
+        let picked: (String) -> Void
+        init(_ picked: @escaping (String) -> Void) { self.picked = picked }
+        @objc func pick(_ sender: NSButton) { picked(sender.title) }
+    }
+
+    func makeCoordinator() -> Target { Target(picked) }
+
+    func makeNSView(context: Context) -> NSView {
+        let menu = MenuView()
+        for (i, (title, id)) in items.enumerated() {
+            let b = ItemButton(title: title, target: context.coordinator, action: #selector(Target.pick(_:)))
+            b.isBordered = false
+            b.alignment = .left
+            b.setAccessibilityIdentifier(id)
+            b.frame = NSRect(x: 8, y: 4 + 22 * (items.count - 1 - i), width: 104, height: 20)
+            menu.addSubview(b)
+        }
+        return menu
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 struct FixtureView: View {
@@ -59,6 +112,38 @@ struct FixtureView: View {
                 Text(model.sendState)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("send-state")
+                Spacer(minLength: 0)
+                // Same name as the popover's button: the table must rank the
+                // open popover's one first (transient targets).
+                Button("Archive") { model.opened = "Archived from the window" }
+                    .accessibilityIdentifier("window-archive")
+                Button("Actions") { model.showMenu.toggle() }
+                    .accessibilityIdentifier("actions-button")
+                    .overlay(alignment: .topTrailing) {
+                        if model.showMenu {
+                            InlineMenu(items: [("Rename", "menu-rename"), ("Archive", "menu-archive")]) { title in
+                                model.opened = "\(title) from the menu"
+                                model.showMenu = false
+                            }
+                            .frame(width: 120, height: 52)
+                            .offset(y: -58)
+                        }
+                    }
+                Button("More") { model.showMore = true }
+                    .accessibilityIdentifier("more-button")
+                    .popover(isPresented: $model.showMore, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("More actions")
+                            Button("Archive") { model.opened = "Archived from the popover"; model.showMore = false }
+                                .accessibilityIdentifier("popover-archive")
+                            Button("Keep") { model.showMore = false }
+                                .accessibilityIdentifier("popover-keep")
+                            SecureField("Passcode", text: $model.passcode)
+                                .accessibilityIdentifier("popover-passcode")
+                        }
+                        .padding(12)
+                        .frame(width: 180)
+                    }
             }
             if model.confirming {
                 HStack(spacing: 8) {
@@ -126,6 +211,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["FIXTURE_ACTIVATE"] == "1" {
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
+        }
+        // FIXTURE_SCENARIO=popover|menu: open the More popover or the
+        // Actions menu at launch, without activating, so tests read them
+        // through AX with no input at all.
+        switch ProcessInfo.processInfo.environment["FIXTURE_SCENARIO"] {
+        case "popover":
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.model.showMore = true }
+        case "menu":
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.model.showMenu = true }
+        default:
+            break
         }
     }
 

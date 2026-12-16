@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from ..config import _is_loopback
-from ..redact import redact
+from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
@@ -66,13 +66,15 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
             text = str(err.get("message") or err.get("type") or err.get("status") or err)
             code = err.get("code") or err.get("status")
             if isinstance(code, (str, int)) and str(code) not in text:
-                text = f"{code}: {text}"
+                # After the message, not before: "invalid_api_key: Incorrect..."
+                # reads to redact() as "api_key: <value>" and loses a word.
+                text = f"{text} ({code})"
         else:
             text = str(err)
     except (ValueError, AttributeError):
         pass
     # Scrub before cutting, so a key is never left half-visible at the limit.
-    return redact(text)[:limit]
+    return redact_provider_text(text)[:limit]
 
 
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:

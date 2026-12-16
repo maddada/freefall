@@ -167,3 +167,27 @@ def test_backend_factory_selects_by_platform():
 
     assert isinstance(make_input_backend(False), DryRunBackend)
     assert isinstance(make_input_backend(True), WindowsBackend)
+
+
+def test_unicode_newlines_and_tabs_use_virtual_keys(monkeypatch):
+    from freefall.act import windows as W
+    from freefall.act.events import OSEvent
+
+    dispatched = []
+    b = W.WindowsBackend.__new__(W.WindowsBackend)
+    b._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 0x1C if vk == W.VK_NAMES["return"] else 0x0F)
+    b._dispatch = dispatched.extend
+    monkeypatch.setattr(W.time, "sleep", lambda _: None)
+
+    b.post(OSEvent("unicode", text="a\r\nb\tc😀"))
+
+    # a, Return, b, Tab, c (down/up each), then the emoji's surrogate pair (down/up each).
+    assert len(dispatched) == 14
+    assert dispatched[0].ki.wScan == ord("a") and dispatched[0].ki.dwFlags == W.KEYEVENTF_UNICODE
+    assert dispatched[2].ki.wVk == W.VK_NAMES["return"] and dispatched[2].ki.dwFlags == 0
+    assert dispatched[3].ki.wVk == W.VK_NAMES["return"] and dispatched[3].ki.dwFlags == W.KEYEVENTF_KEYUP
+    assert dispatched[4].ki.wScan == ord("b") and dispatched[4].ki.dwFlags == W.KEYEVENTF_UNICODE
+    assert dispatched[6].ki.wVk == W.VK_NAMES["tab"] and dispatched[6].ki.dwFlags == 0
+    assert dispatched[7].ki.wVk == W.VK_NAMES["tab"] and dispatched[7].ki.dwFlags == W.KEYEVENTF_KEYUP
+    assert dispatched[8].ki.wScan == ord("c") and dispatched[8].ki.dwFlags == W.KEYEVENTF_UNICODE
+    assert [d.ki.wScan for d in dispatched[10:]] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]

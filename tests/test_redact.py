@@ -90,11 +90,11 @@ def test_stream_error_event_is_scrubbed(keys, mock):
 def test_error_codes_survive(keys):
     assert (
         _http._safe_error_text(json.dumps({"error": {"message": "quota", "code": "rate_limited"}}).encode())
-        == "rate_limited: quota"
+        == "quota (rate_limited)"
     )
     assert (
         _http._safe_error_text(b'[{"error": {"message": "model not found", "status": "NOT_FOUND"}}]')
-        == "NOT_FOUND: model not found"
+        == "model not found (NOT_FOUND)"
     )
 
 

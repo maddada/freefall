@@ -19,7 +19,7 @@ from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .gemini import default_thinking
+from .gemini import _drop_thinking_for_retry, default_thinking
 
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -461,19 +461,19 @@ class GeminiComputerUseProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
 
+        self.timing = StreamTiming()
+        payload = build_payload(
+            messages,
+            images,
+            tools=tools,
+            max_tokens=max_tokens,
+            environment=self.environment,
+            excluded_predefined_functions=self.excluded_predefined_functions,
+            enable_prompt_injection_detection=self.enable_prompt_injection_detection,
+            thinking_level=self.thinking_level,
+        )
+        retried = False
         while True:
-            self.timing = StreamTiming()
-            payload = build_payload(
-                messages,
-                images,
-                tools=tools,
-                max_tokens=max_tokens,
-                environment=self.environment,
-                excluded_predefined_functions=self.excluded_predefined_functions,
-                enable_prompt_injection_detection=self.enable_prompt_injection_detection,
-                thinking_level=self.thinking_level,
-            )
-
             text_buffer: list[str] = []
             yielded = False
 
@@ -536,16 +536,19 @@ class GeminiComputerUseProvider:
                                         yielded = True
                                         yield pending
             except ProviderError as exc:
-                # Some models reject a thinkingLevel with HTTP 400; drop it once and retry.
-                if self.thinking_level and not yielded and "HTTP 400" in str(exc):
-                    self.thinking_level = None
+                if not yielded and _drop_thinking_for_retry(payload, exc):
+                    retried = True
+                    self.timing = StreamTiming()
                     continue
                 raise
 
             pending = flush_text_buffer()
             if pending is not None:
                 self.timing.mark_token()
+                yielded = True
                 yield pending
+            if retried and yielded:
+                self.thinking_level = None
             self.timing.mark_done()
             return
 

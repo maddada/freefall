@@ -23,7 +23,8 @@ class UserInputMonitor:
     def __init__(
         self,
         killswitch: KillSwitch,
-        on_user_input: Callable[[str], None] | None = None,
+        # (kind, keycode, at): `at` is the event's time.monotonic.
+        on_user_input: Callable[[str, int | None, float], None] | None = None,
         on_kill: Callable[[], None] | None = None,
     ):
         self.killswitch = killswitch
@@ -48,7 +49,9 @@ class UserInputMonitor:
         self.last_user_input = now
         self.user_events += 1
         if self.on_user_input:
-            self.on_user_input(kind)
+            # The event's own time, not when its callback runs: the brain
+            # judges a confirmation's answer keys by it (Brain._answers_prompt).
+            self.on_user_input(kind, keycode, now)
 
     def idle_for(self) -> float:
         if self.last_user_input is None:

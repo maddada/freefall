@@ -13,6 +13,7 @@ class FrameRing:
     def __init__(self, size: int = 8):
         self._frames: deque[Frame] = deque(maxlen=size)
         self._lock = threading.Lock()
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._seq = 0
         self.last_changed_t: float | None = None
         # Counts frames marked changed. Unlike last_changed_t it never ties
@@ -27,7 +28,31 @@ class FrameRing:
             if frame.changed:
                 self.last_changed_t = frame.t
                 self.changes += 1
+            waiters = self._take_waiters()
+        self._wake(waiters)
         return frame
+
+    def notify(self) -> None:
+        """Wake readers after a kept frame changed in place (its metadata arrived
+        after the pixels): a predicate may match it now without a new push."""
+        with self._lock:
+            waiters = self._take_waiters()
+        self._wake(waiters)
+
+    def _take_waiters(self) -> set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]:
+        # Under the lock. Coalesce a burst until each reader has rescanned the ring.
+        waiters, self._waiters = self._waiters, set()
+        return waiters
+
+    @staticmethod
+    def _wake(waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]) -> None:
+        # Capture can run on a worker thread. Wake each reader on its own loop.
+        for loop, ready in waiters:
+            try:
+                loop.call_soon_threadsafe(ready.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
 
     def latest(self, n: int = 1) -> list[Frame]:
         with self._lock:
@@ -49,7 +74,8 @@ class FrameRing:
                     return f
         return None
 
-    async def wait_for(self, predicate, timeout: float, poll: float = 0.015) -> Frame | None:
+    async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None:
+        """Wait for a matching frame. Pass poll for predicates that can change without a push."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
@@ -57,10 +83,26 @@ class FrameRing:
                 for f in self._frames:
                     if predicate(f):
                         return f
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return None
-            await asyncio.sleep(min(poll, remaining))
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return None
+                if poll is None:
+                    # Register under the scan lock so a frame cannot arrive in the gap.
+                    ready = asyncio.Event()
+                    self._waiters.add((loop, ready))
+            if poll is not None:
+                await asyncio.sleep(min(poll, remaining))
+                continue
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await ready.wait()
+            except TimeoutError:
+                # A push may have won the lock just before the timeout callback.
+                # Scan once more against the same deadline.
+                continue
+            finally:
+                with self._lock:
+                    self._waiters.discard((loop, ready))
 
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)

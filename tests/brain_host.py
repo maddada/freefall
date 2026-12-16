@@ -35,6 +35,14 @@ def as_brain_host(monkeypatch, platform: str) -> None:
     monkeypatch.setattr(prompt, "local_platform", lambda: own)  # imported by name there
 
 
+def pinned() -> bool:
+    """Does the brain read key names like a chosen OS rather than the one
+    running the test (as_brain_host, or a test's own sys for act/keys.py)?"""
+    import freefall.act.keys as keys
+
+    return keys.sys is not sys
+
+
 def reads_windows_keys() -> bool:
     """Does the brain read key names like a Windows brain right now?"""
     import freefall.act.keys as keys

@@ -1,5 +1,7 @@
 import asyncio
+from unittest.mock import patch
 
+from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig, timing_table
@@ -34,6 +36,21 @@ def make(script, decider=None, delay=0.0, **cfg):
         printer=lambda msg: None,
     )
     return brain, provider, backend, decider
+
+
+def test_target_decider_sees_the_newest_frame():
+    brain, _, _, decider = make('done "ok"\n', verify_done=False)
+    brain.cursor = lambda: (50, 30)
+    brain.ax_chain = lambda x, y: [AXElement("AXButton", "Save"), AXElement("AXWindow", "Editor")]
+    brain.transcript.append("What does this do?")
+    newest = brain.ring.push(Frame(b"new screen", 1280, 831, brain.clock.now(), display=DISPLAY))
+
+    with patch.object(decider, "decide", wraps=decider.decide) as decide:
+        asyncio.run(brain.run("Explain the control"))
+
+    decide.assert_awaited_once()
+    assert decider.calls[0]["questions"] == ["target"]
+    assert decide.await_args.kwargs["images"] == [newest]
 
 
 def test_commands_dispatch_while_model_is_still_streaming():

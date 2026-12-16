@@ -644,6 +644,8 @@ def feedback_line(kind: str, ids: list[str] | None = None, by: str = "user") -> 
             else "Your drawings were cleared."
         )
     if kind == "dismissed":
+        if by == "client":
+            return f"The client removed {names}."
         return f"The user dismissed {names}. Do not draw it again unless asked."
     if kind == "moved":
         return f"{names} moved with its window or element: the screen changed, look again before clicking."

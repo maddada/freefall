@@ -106,19 +106,53 @@ above are fully tested on macOS.
 ## Packaging
 
 `packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
-the release client in `bin\` (added to PATH), a standalone CPython in
-`brain\python\` checked against the SHA-256 you pass, the brain installed into
-it from this checkout with its exactly pinned dependencies (wheels only), and
-`freefall-brain.cmd` to start it on loopback. No path of the build machine
-ships: the client is built with `--remap-path-prefix` for the checkout and
-the cargo home, pip installs with `--no-compile`, `direct_url.json` and the
-`Scripts\` launchers are removed, byte-code is compiled once with
-`python -B -m compileall -f -s <stage> -p brain\python --invalidation-mode unchecked-hash`,
-the brain runs with `-B`, and the build fails if any staged file still names
-the checkout, the stage folder or the cargo home. It builds a file; it does
-not sign, upload or publish. The `windows-msi` CI job runs it when the
-`FREEFALL_PY_URL` and `FREEFALL_PY_SHA256` repository variables are set.
+the release client in `bin\` (added to PATH), the python.org Windows
+embeddable Python in `brain\python\` (version and SHA-256 pinned in the
+script), the brain and its dependencies next to it, and `freefall-brain.cmd`
+to start it on loopback.
+
+- **Signed Python.** Windows Smart App Control, which runs only signed or
+  reputable code, blocked the unsigned `_asyncio.pyd` and `_overlapped.pyd` of
+  the earlier standalone CPython, so the brain could not start (public #810).
+  python.org's embeddable Python is signed, and the build fails unless every
+  `.exe`, `.dll` and `.pyd` in it has a valid signature from an exact,
+  expected signer, matched by certificate thumbprint and common name: the
+  Python Software Foundation for everything except `vcruntime140.dll` and
+  `vcruntime140_1.dll`, which are Microsoft's: their own signature ("Microsoft
+  Windows Software Compatibility Publisher"), or the Windows system catalog's
+  ("Microsoft Windows"), which Windows can report instead because it ships the
+  same DLLs. The SHA-256 pin on the archive fixes the files themselves. A
+  failed check lists every file that did not match.
+- **Hash-locked dependencies,** as the macOS DMG does: every dependency is an
+  exact pin in `pyproject.toml` (with `pywin32`, mcp's Windows-only
+  dependency, under a `sys_platform == 'win32'` marker), installed from
+  `scripts/brain-lock-windows.txt` (`python3 scripts/dmg_brain.py lock`
+  regenerates it with `uv pip compile --python-platform x86_64-pc-windows-msvc
+  --generate-hashes`) with `--require-hashes --no-deps`, wheels only, from
+  PyPI only, with `PIP_CONFIG_FILE` set to the null device and no `PIP_*`
+  variable from the build machine. The build fails if the lock and the pins
+  differ or if pip installed anything that is not an exact pin. The embeddable
+  Python has no pip, so a host Python of the same minor version installs into
+  its `Lib\site-packages` through a throwaway build venv, and the brain itself
+  is built offline (`--no-build-isolation --no-index`) with the locked
+  setuptools.
+- **Still unsigned:** the client and the compiled parts of some dependency
+  wheels (cffi, cryptography, msgpack, pillow, pydantic-core, pywin32,
+  rpds-py, websockets). The build prints them; Smart App Control judges those
+  by reputation.
+- **Isolated brain:** `freefall-brain.cmd` runs `python.exe -I -B`, so user
+  site-packages, `PYTHONPATH` and `PYTHONUSERBASE` cannot load code into it.
+- **No build-machine paths:** the client is built with `--remap-path-prefix`
+  for the checkout and the cargo home, pip installs with `--no-compile`,
+  `direct_url.json` and the console-script launchers are removed, byte-code is
+  compiled once with
+  `python -B -m compileall -f -s <stage> -p brain\python --invalidation-mode unchecked-hash`,
+  and the build fails if any staged file still names the checkout, the stage
+  folder or the cargo home.
+
+It builds a file; it does not sign, upload or publish. The `msi` CI job runs it
+on every pull request, with Python 3.13 as the host.
 
 ```
-pwsh clients/windows/packaging/build-msi.ps1 -PythonUrl <install_only archive URL> -PythonSha256 <hex>
+pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 ```

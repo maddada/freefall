@@ -71,7 +71,8 @@ class Bridge:
             port, token = int(endpoint["port"]), endpoint["token"]
             if not isinstance(token, str):
                 return None
-            reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port, limit=16 << 20), 5)
+            async with asyncio.timeout(5):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=16 << 20)
         except (OSError, ValueError, KeyError, TypeError, TimeoutError):
             return None
         return reader, writer, token

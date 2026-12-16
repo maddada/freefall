@@ -13,6 +13,7 @@ works without the key touching disk.
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import sys
 import tomllib
@@ -90,6 +91,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # another company than the one the user chose.
         "provider",
         "stt",
+        "stt_early",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -230,6 +232,11 @@ class Config:
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
     partial_every_s: float = 1.0
+    # Start transcribing in the pause before push to talk is released (or the
+    # VAD closes an utterance), so the transcript is ready sooner
+    # (audio/early.py). "auto": only when speech-to-text stays on this
+    # computer; "on": any vendor (a cloud service may be called twice); "off".
+    stt_early: str = "auto"
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"
@@ -386,13 +393,25 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
 
 
-def _coerce(current: Any, raw: str) -> Any:
+def _coerce(current: Any, raw: str, env: str = "") -> Any:
     if isinstance(current, bool):
         return raw.lower() in {"1", "true", "yes", "on"}
     if isinstance(current, int):
-        return int(raw)
+        try:
+            return int(raw)
+        except ValueError:
+            name = env or "value"
+            raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
     if isinstance(current, float):
-        return float(raw)
+        try:
+            value = float(raw)
+        except ValueError:
+            name = env or "value"
+            raise ConfigError(f"{name} must be a number, got {raw!r}") from None
+        if not math.isfinite(value):
+            name = env or "value"
+            raise ConfigError(f"{name} must be a finite number, got {raw!r}")
+        return value
     if isinstance(current, list):
         return [p for p in raw.split(",") if p]
     return raw
@@ -445,12 +464,13 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)
             raise ConfigError(f"cannot read config {p}: {detail}") from exc
     for f in fields(cfg):
-        raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
+        env = f"FREEFALL_{f.name.upper()}"
+        raw = os.environ.get(env)
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
-            setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw))
+            setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw, env))
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
-            setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))
+            setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
     if overrides:
         _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
     # Path("") is the current directory. Only store notes, tasks or logs
@@ -471,6 +491,12 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    early = str(cfg.stt_early or "auto").strip().lower()
+    if early not in ("auto", "on", "off"):
+        raise ConfigError(
+            f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
+        )
+    cfg.stt_early = early
     return cfg
 
 

@@ -9,6 +9,14 @@ from freefall.commands import Command, Rejected, parse_line, quote
 from freefall.safety.gate import SafetyGate
 from test_brain import make
 from test_instant import ack, client, send, until
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
 
 
 @pytest.mark.parametrize(
@@ -32,7 +40,7 @@ def test_instant_link_is_one_gated_command(request_text, address):
     assert lines == ["open " + quote(address)]
     command = parse_line(lines[0])
     assert isinstance(command, Command) and command.args["text"] == address
-    assert SafetyGate().needs_risk_check(command)
+    assert SafetyGate(platform="macos").needs_risk_check(command)
 
 
 @pytest.mark.parametrize("address", ["file:///tmp/test", "ftp://example.org", "custom:abc", "data:text/plain,hello"])

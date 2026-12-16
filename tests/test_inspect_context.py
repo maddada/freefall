@@ -7,6 +7,14 @@ import pytest
 from freefall.types import DisplayGeometry, Frame
 
 from test_guide import guide_brain
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates here (guide_brain) name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
 
 
 @pytest.mark.parametrize("screens", [1, 2, 3])

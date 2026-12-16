@@ -13,7 +13,9 @@ def test_closing_a_disconnected_session_releases_resources_without_sending():
     async def run():
         socket = SimpleNamespace(send=AsyncMock(side_effect=ConnectionClosedOK(None, None)))
         session = Session(Config(), socket)
-        live = SimpleNamespace(close=AsyncMock(), cancel_tools=Mock(), backend=SimpleNamespace(name="fake"))
+        live = SimpleNamespace(
+            close=AsyncMock(), cancel_tools=Mock(return_value=[]), backend=SimpleNamespace(name="fake")
+        )
         session.live = live
         session.capture = SimpleNamespace(stop=Mock())
         session.telemetry = SimpleNamespace(close=Mock())

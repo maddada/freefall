@@ -15,6 +15,13 @@ pub struct Bgra {
 /// frames over 16 MP, and models see less detail than this anyway).
 pub const MAX_WIDTH: u32 = 1920;
 
+/// Whether a captured frame's content size has pixels to read. Windows
+/// Graphics Capture sends 0x0 (or negative) sizes while a window is
+/// minimized or being resized; such a frame is skipped.
+pub fn has_pixels(width: i32, height: i32) -> bool {
+    width > 0 && height > 0
+}
+
 impl Bgra {
     pub fn black(width: u32, height: u32) -> Bgra {
         let mut data = vec![0u8; width as usize * height as usize * 4];
@@ -177,6 +184,14 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_capture_frames_have_no_pixels() {
+        assert!(!has_pixels(0, 720));
+        assert!(!has_pixels(1280, 0));
+        assert!(!has_pixels(-1, -1));
+        assert!(has_pixels(1280, 720));
+    }
 
     fn solid(w: u32, h: u32, bgr: [u8; 3]) -> Bgra {
         let mut b = Bgra::black(w, h);

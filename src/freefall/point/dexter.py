@@ -108,7 +108,8 @@ async def probe(url: str, key: str | None = None, timeout: float = 3.0, connect:
     pointer = DexterPointer(url, key=key, connect=connect)
     t0 = time.perf_counter()
     try:
-        ws = await asyncio.wait_for(pointer._open(), timeout)
+        async with asyncio.timeout(timeout):
+            ws = await pointer._open()
     except Exception as exc:
         raise PointerError(f"cannot reach {url} ({type(exc).__name__})") from exc
     try:
@@ -237,7 +238,9 @@ class DexterPointer:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise PointerError(f"no {'/'.join(sorted(kinds))} from dexter-server in {timeout:.0f} s")
-            kind, value = wire.decode(await asyncio.wait_for(ws.recv(), left))
+            async with asyncio.timeout(left):
+                raw = await ws.recv()
+            kind, value = wire.decode(raw)
             if kind in kinds:
                 return kind, value
             if kind not in ("obs_ack", "keepalive", "actions"):
@@ -468,9 +471,12 @@ class DexterPointer:
             await asyncio.gather(recv_task, return_exceptions=True)
             # Let lines already decided finish: they are short and gated.
             try:
-                await asyncio.wait_for(send_task, STEP_TIMEOUT_S)
-            except (TimeoutError, asyncio.TimeoutError):
+                async with asyncio.timeout(STEP_TIMEOUT_S):
+                    await send_task
+            except TimeoutError:
                 send_task.cancel()
+                if result.status == "done":
+                    result.status, result.detail = "timeout", "waiting for command acknowledgement"
             if failed and result.status not in ("stopped", "error"):
                 result.status, result.detail = "stopped", f"command not run: {failed[0]}"
 

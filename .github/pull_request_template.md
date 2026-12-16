@@ -1,6 +1,16 @@
 ## What and why
 
-<!-- One or two sentences. Link the issue it closes. -->
+<!-- One or two sentences. Link the issue it closes (Fixes #NNN). -->
+
+## Related work
+
+<!-- Link any related issues or PRs, especially overlapping ones.
+     If another PR does part of this, say so here so it is not duplicated. -->
+
+## How it was tested
+
+<!-- What you ran and on which platform (macOS / Windows / Linux).
+     Note anything you could not test. CI runs the same checks. -->
 
 ## Checklist
 

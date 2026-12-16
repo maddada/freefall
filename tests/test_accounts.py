@@ -77,11 +77,16 @@ def test_a_hanging_cli_times_out_without_holding_up_the_others(home, monkeypatch
     fake(home, "codex", "exec sleep 30")
     fake(home, "claude", "sleep 30 &\nwait")  # leaves a child holding the pipe
     fake(home, "agy", "exit 0")
+    # Each probe has its own timeout. 4 s leaves the fast CLI room to start
+    # on a loaded machine (at 1 s, `exit 0` itself timed out under load),
+    # while the two hanging ones run past it either way.
+    timeout = 4
     start = time.monotonic()
-    found = detect(home, timeout=1)
+    found = detect(home, timeout=timeout)
     took = time.monotonic() - start
     assert found == {"codex": accounts.TIMED_OUT, "claude": accounts.TIMED_OUT, "antigravity": accounts.SIGNED_IN}
-    assert took < 4, f"probes ran in turn or waited past the deadline: {took:.1f}s"
+    # In turn, the two hanging probes alone would take 2 x timeout.
+    assert took < 2 * timeout - 1, f"probes ran in turn or waited past the deadline: {took:.1f}s"
 
 
 def test_the_child_gets_no_keys(home):

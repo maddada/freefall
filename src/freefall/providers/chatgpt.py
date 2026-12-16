@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
@@ -503,8 +503,9 @@ class ProcessTransport(Transport):
             try:
                 if p.stdin and not p.stdin.is_closing():
                     p.stdin.close()
-                await asyncio.wait_for(p.wait(), 2)
-            except (asyncio.TimeoutError, ProcessLookupError, OSError):
+                async with asyncio.timeout(2):
+                    await p.wait()
+            except (TimeoutError, ProcessLookupError, OSError):
                 try:
                     p.kill()
                     await p.wait()
@@ -584,8 +585,11 @@ class CodexClient:
         self._pending[rid] = fut
         await self.t.send({"method": method, "id": rid, "params": params})
         try:
-            msg = await asyncio.wait_for(fut, timeout)
-        except asyncio.TimeoutError as exc:
+            # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
+            # cancel that lands as the reply arrives (see stream()).
+            async with asyncio.timeout(timeout):
+                msg = await fut
+        except TimeoutError as exc:
             self._pending.pop(rid, None)
             raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
         if "error" in msg:
@@ -779,6 +783,14 @@ class ChatGPTProvider:
         finished = False
         sent_lines = 0
         text: list[str] = []
+        # Each tool call runs once: Codex can deliver a call again (the same
+        # callId), also after a retry (an `error` with willRetry), which
+        # continues the reply rather than writing it again. The lines go out
+        # as Deltas at their offset in the reply, so the brain passes on only
+        # what did not already run (brain/stream_guard.py).
+        calls_seen: set[str] = set()
+        attempt = 0
+        attempt_len = 0
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
@@ -786,14 +798,17 @@ class ChatGPTProvider:
             turn = await client.request("turn/start", turn_params)
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
-            # A deadline per read, not asyncio.timeout(): that would span the
-            # yields below and could cancel the brain's own task.
+            # A deadline per read, never around the yields below: those would
+            # make it cancel the brain's own task. asyncio.timeout, not
+            # wait_for: on Python 3.11, wait_for drops a cancel that lands as
+            # the message arrives, and the brain then waits forever for a
+            # turn it cancelled (an early done during the Codex turn).
             deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
             while True:
-                left = deadline - asyncio.get_running_loop().time()
-                if left <= 0:
+                if deadline - asyncio.get_running_loop().time() <= 0:
                     raise TimeoutError
-                msg = await asyncio.wait_for(queue.get(), left)
+                async with asyncio.timeout_at(deadline):
+                    msg = await queue.get()
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
@@ -803,7 +818,12 @@ class ChatGPTProvider:
                 params = msg.get("params") or {}
                 if "id" in msg:  # a request from Codex
                     if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
+                        call = str(params.get("callId") or "")
                         lines = split_lines(params.get("arguments"))
+                        repeat = bool(call) and call in calls_seen
+                        calls_seen.add(call)
+                        if repeat:
+                            lines = []  # already queued: answer again, run nothing
                         await client.reply(
                             msg,
                             {
@@ -820,7 +840,8 @@ class ChatGPTProvider:
                         for line in lines:
                             self.timing.mark_token()
                             sent_lines += 1
-                            yield line + "\n"
+                            yield Delta(line + "\n", attempt_len, attempt)
+                            attempt_len += len(line) + 1
                         continue
                     await self._deny(client, msg)
                     raise ProviderError(
@@ -842,6 +863,15 @@ class ChatGPTProvider:
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
                     raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
+                elif method == "error":
+                    # Codex retries the request but continues the reply: a
+                    # tool call it finished was saved before it ran, so the
+                    # retry does not write those lines again. Only the failed
+                    # attempt's chat text is dropped. The lines already sent
+                    # keep their place (attempt and offset unchanged), so a
+                    # deliberate second "press tab" still runs; a call
+                    # delivered twice is caught by its callId above.
+                    text = []
                 elif method == "turn/completed":
                     finished = True
                     t = params.get("turn") or {}

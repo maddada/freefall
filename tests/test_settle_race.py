@@ -17,6 +17,7 @@ from io import BytesIO
 from PIL import Image
 
 from brain_host import as_brain_host
+from freefall.act.executor import ExecResult
 from freefall.capture.ring import FrameRing, shows_after
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
@@ -188,6 +189,54 @@ def test_frame_captured_before_the_click_is_no_change_for_done():
     assert result.status == "done" and result.summary == "already submitted"
 
 
+def click_then_failed_type_brain(captured, failed_at):
+    """#263: `click; type; done`, where the click succeeds (posted at 1.5 on
+    the client clock) and the type is posted and then fails, its ack carrying
+    `failed_at` (None: no `at`, as a client error reply has). The click's one
+    changed frame, captured at `captured`, reaches the ring while the type is
+    in flight. Returns the run's result and the planner."""
+    from test_brain import _live
+
+    brain, provider, _, _ = _live(
+        ['click 746 519\ntype "cats"\ndone "submitted"\n', 'done "already submitted"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+    )
+    brain.stops_on_refused_line = False  # as the server's brain, which recovers per line
+    run = brain.executor.execute
+
+    async def execute(cmd, frame):
+        if cmd.verb == "type":
+            arrived = brain.clock.now()
+            brain.ring.push(Frame(b"\xff\xd8moved", 1280, 831, arrived, meta={"captured": captured}))
+            return ExecResult(cmd, posted_t=arrived + 0.05, posted_client_t=failed_at, error="type failed")
+        res = await run(cmd, frame)
+        if cmd.verb == "click":
+            res.posted_client_t = 1.5
+        return res
+
+    brain.executor.execute = execute
+    return asyncio.run(brain.run("submit the form")), provider
+
+
+def test_a_later_failed_command_does_not_hide_the_clicks_change():
+    # Captured at 1.7: after the click (1.5), before the failed type's post
+    # (2.0). Before #263 the failed type's time replaced the click's, so this
+    # frame did not count and the click was reported as no change.
+    result, provider = click_then_failed_type_brain(captured=1.7, failed_at=2.0)
+    assert result.status == "done" and result.summary == "submitted" and len(provider.calls) == 1
+
+
+def test_a_frame_captured_before_the_click_is_still_no_change_after_a_later_failure():
+    # Captured at 1.4, before the click (1.5). The failed type's ack has no
+    # `at`; before #263 that dropped the click's post time, so any counted
+    # change passed, this one included.
+    result, provider = click_then_failed_type_brain(captured=1.4, failed_at=None)
+    assert len(provider.calls) == 2, result
+    assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
+    assert result.status == "done" and result.summary == "already submitted"
+
+
 def test_session_drops_a_captured_time_after_the_frame_ts(monkeypatch):
     async def go():
         async with client("background", platform="macos") as (ws, s):
@@ -198,3 +247,31 @@ def test_session_drops_a_captured_time_after_the_frame_ts(monkeypatch):
 
     seen = asyncio.run(go())
     assert seen[18] is None and seen[19] == 2.9
+
+
+def test_capture_time_that_arrives_after_the_frame_wakes_a_waiting_settle(monkeypatch):
+    # Readers wake on a push, not a timer. The frame's pixels land first and
+    # only its later metadata places it after the input, so that metadata
+    # must wake the reader too, or it would wait for the next frame.
+    async def go():
+        async with client("background", platform="macos") as (ws, s):
+            await ws.send(HEADER.pack(1, 2.0, 18) + jpeg("black"))
+            await until_frame(s, 18)
+            waiter = asyncio.create_task(s.ring.wait_change_after(1e9, 5, client_t=1.5))
+            await asyncio.sleep(0.05)
+            assert not waiter.done()
+            start = time.monotonic()
+            await send(ws, "media.frame.meta", seq=18, display=7, captured=1.9)
+            found = await asyncio.wait_for(waiter, 5)
+            return found and found.seq, time.monotonic() - start
+
+    seq, took = asyncio.run(go())
+    assert seq == 18 and took < 1
+
+
+async def until_frame(s, seq):
+    for _ in range(200):
+        if any(f.seq == seq for f in s.ring.latest(4)):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"frame {seq} never reached the ring")

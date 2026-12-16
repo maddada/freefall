@@ -297,6 +297,14 @@ final class AppState: ObservableObject {
     /// The latest answer Freefall gave in words (Copy / Insert).
     @Published var answer: String?
     @Published var answerNote: String?
+    /// The card holds what went wrong (an error, a lost connection), not an
+    /// answer: it says so and offers no Insert.
+    @Published var answerIsProblem = false
+    /// Tries the brain again by itself after the connection drops.
+    let reconnectPolicy = ReconnectPolicy()
+    /// The try in progress after a drop; 0 when connected or not recovering.
+    private(set) var reconnectAttempt = 0
+    private var reconnectWork: DispatchWorkItem?
     let memory: MemoryStore
     let loginItem: LaunchAtLogin
     let microphones: AudioInputListing
@@ -579,6 +587,8 @@ final class AppState: ObservableObject {
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        reconnectWork?.cancel()  // a connect now replaces a scheduled retry
+        reconnectWork = nil
         let attempt = UUID()
         connectionAttempt = attempt
         session?.close()
@@ -622,6 +632,7 @@ final class AppState: ObservableObject {
                 self.status = .unreachable(why)
                 self.failPending(why)
                 self.endLiveWithoutSession()
+                if self.reconnectAttempt > 0 { self.recover(after: why) }  // a retry that failed: the next one
             }
         }
     }
@@ -717,6 +728,15 @@ final class AppState: ObservableObject {
             cfg.speechKey = { nil }
         }
         let s = ClientSession(config: cfg, overlay: overlay)
+        wire(s)
+        status = .connecting
+        session = s
+        s.start()
+    }
+
+    /// What the app does with a session's events. Separate from opening it,
+    /// so tests can drive a session that never connects anywhere.
+    func wire(_ s: ClientSession) {
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
@@ -727,6 +747,10 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
+            if self.reconnectAttempt > 0 {  // back after a drop: say so
+                self.reconnectAttempt = 0
+                self.notify(.reconnected, state: .done)
+            }
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
             if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
@@ -737,9 +761,14 @@ final class AppState: ObservableObject {
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
+            // Only a connection that was up, or a retry, recovers by itself:
+            // a session refused before it opened (Drive without Input
+            // Monitoring) would only fail again.
+            let lost = self.status == .connected || self.reconnectAttempt > 0
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
+            if lost { self.recover(after: why) }
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
@@ -758,12 +787,13 @@ final class AppState: ObservableObject {
         }
         s.events.error = { [weak self] e in
             if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
+            // The overlay shows the short line (ClientSession); when that
+            // line could not say it all, the card has the whole reason.
+            let n = CompanionNotice.error(code: e.code, message: e.message)
+            if n.full != n.short { self?.showProblem(n.full) }
         }
         s.events.clock = { [weak self] c in self?.clock(c) }
         s.events.log = { NSLog("Freefall: %@", $0) }
-        status = .connecting
-        session = s
-        s.start()
     }
 
     /// `replay`: History's "Replay in Dry-run". The title may have been written
@@ -937,6 +967,52 @@ final class AppState: ObservableObject {
         guard !t.isEmpty, forcedMode == nil else { return }  // the first-run dry run shows its own result
         answer = t
         answerNote = nil
+        answerIsProblem = false
+    }
+
+    /// What went wrong, in full, in the answer card ("What happened").
+    func showProblem(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        answer = t
+        answerNote = nil
+        answerIsProblem = true
+    }
+
+    /// The companion says it in a few words (40 characters at most), the
+    /// bubble next to it and the card say it in full.
+    func notify(_ n: CompanionNotice, state: BuddyState) {
+        overlay.model.set(state: state, text: n.short)
+        overlay.model.say(n.full)
+        showProblem(n.full)
+    }
+
+    /// The connection dropped: say so, and try again by itself on the
+    /// policy's schedule. After the last try it says it gave up, and the
+    /// next request (or Settings) tries again.
+    func recover(after why: String) {
+        guard disclosureAccepted else {
+            reconnectAttempt = 0
+            return
+        }
+        reconnectAttempt += 1
+        guard let delay = reconnectPolicy.delay(before: reconnectAttempt) else {
+            reconnectAttempt = 0
+            notify(.gaveUp(reason: why, tries: reconnectPolicy.tries), state: .error)
+            return
+        }
+        notify(.reconnecting(reason: why, attempt: reconnectAttempt, of: reconnectPolicy.tries), state: .error)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.reconnectAttempt > 0 else { return }
+            self.connect()
+        }
+        reconnectWork = work
+        scheduleReconnect(delay, work)
+    }
+
+    /// Runs a retry after its delay; replaced in tests so it runs at once.
+    lazy var scheduleReconnect: (Double, DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func copyAnswer() {

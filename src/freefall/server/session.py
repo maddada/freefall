@@ -9,8 +9,8 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack, suppress
-from dataclasses import asdict
+from contextlib import AsyncExitStack, contextmanager, suppress
+from dataclasses import asdict, replace
 from io import BytesIO
 
 from PIL import Image
@@ -18,6 +18,7 @@ from PIL import Image
 from .. import draw, instant
 from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError, is_local
+from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
@@ -30,7 +31,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
-from ..redact import redact
+from ..redact import error_text, redact
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
@@ -162,21 +163,39 @@ def log(line: str) -> None:
 
 def failure_message(result) -> str:
     """What the user sees when a planned task ends without `done`: the
-    status in plain words, plus the error when there is one (keys scrubbed)."""
-    reason = redact(result.error or "").strip()
+    status in plain words, plus the error when there is one (keys scrubbed,
+    one line). "without verification" is kept for a model that said done
+    without the screen showing it."""
+    reason = " ".join(redact(result.error or "").split())
     if result.status == "error":
-        text = "Task failed" + (f": {reason}" if reason else "")
+        model = getattr(result, "failed_model", "")
+        if model:
+            text = f"Model call failed ({model})" + (f": {reason}" if reason else "")
+        else:
+            text = "Task failed" + (f": {reason}" if reason else "")
     elif result.status == "max_turns":
-        text = f"Stopped after {result.turns} turns without finishing"
+        unit = "turn" if result.turns == 1 else "turns"
+        text = f"Stopped after {result.turns} {unit} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
     elif result.status == "stuck":
-        text = "Stopped: " + (reason or "the same actions kept repeating")
+        # The repeat guard's reason quotes the repeated lines, which can hold
+        # text the model typed: never echoed to the overlay, History or log.
+        text = "Stopped: the same actions kept repeating without progress"
     elif result.status == "stopped":
         text = "Task stopped" + (f": {result.summary}" if result.summary and result.summary != "stopped" else "")
     else:
         text = "Task ended without verification" + (f": {reason}" if reason else "")
     return text[:300]
+
+
+def failure_note(result, message: str) -> str:
+    """The History note of a failed task. An unverified run keeps the
+    model's claim, marked as unverified so it never reads as a success."""
+    if result.status == "unverified" and result.summary:
+        claim = " ".join(redact(result.summary).split())
+        return f"Not verified: {claim}"[:300]
+    return message
 
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
@@ -191,10 +210,14 @@ class Session:
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self._validated_jpeg: tuple[bytes, int, int] | None = None
         self.tasks = TaskStore()
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self._publish_lock = asyncio.Lock()
+        self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
+        self._last_note_id = 0
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
@@ -202,9 +225,12 @@ class Session:
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
         self.job = None
-        # live_act is in progress. idle() watches this as well as `job`:
-        # Live does not use `job`, and a second turn would share one cmd_id.
+        # A Live `act` or `draw` batch holds the turn (live_turn). idle()
+        # watches this as well as `job`: Live does not use `job`, and a second
+        # turn would share one cmd_id. acting_owner is the Live tool task that
+        # holds it, so its own live_act calls go through.
         self.acting = False
+        self.acting_owner = None
         self.current = None
         self.stopping = False
         self.stopped = set()
@@ -219,6 +245,10 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
+        # Transcribes push to talk in the pause before the keys are released
+        # (audio/early.py); one per recording, handed to listen() at the end.
+        # It only transcribes: nothing is planned or run before the release.
+        self.early = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -309,7 +339,8 @@ class Session:
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
-            return await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                return await future
         except TimeoutError:
             return None
         finally:
@@ -411,29 +442,37 @@ class Session:
             return
         if kind == 2:
             if len(payload) % 2:
-                self.audio.clear()
+                self.drop_audio()
                 raise ValueError("invalid PCM16")
             if self.audio_overflow:
                 return  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
                 # Not an invalid event: the user just talked long. Nothing of
                 # this recording is transcribed or sent anywhere.
-                self.audio.clear()
+                self.drop_audio()
                 self.audio_overflow = True
                 return
             self.audio.extend(payload)
+            self.feed_early(payload)
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
-        try:
-            image = Image.open(BytesIO(payload), formats=["JPEG"])
-        except Image.DecompressionBombError as exc:
-            raise ValueError("frame too large") from exc
-        with image as im:
-            if im.width * im.height > 16000000:
-                raise ValueError("frame too large")
-            im.load()
-            w, h = im.size
+        # An exact heartbeat can share the last accepted JPEG and its decoded
+        # dimensions. The privacy mask and observation time can still change.
+        payload = bytes(payload)
+        previous = self._validated_jpeg
+        if previous is not None and payload == previous[0]:
+            payload, w, h = previous
+        else:
+            try:
+                image = Image.open(BytesIO(payload), formats=["JPEG"])
+            except Image.DecompressionBombError as exc:
+                raise ValueError("frame too large") from exc
+            with image as im:
+                if im.width * im.height > 16000000:
+                    raise ValueError("frame too large")
+                im.load()
+                w, h = im.size
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -451,6 +490,8 @@ class Session:
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
             return
+        if self.cfg.ring_size:
+            self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         self.ring.push(
             Frame(
@@ -467,11 +508,36 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
-    async def listen(self, pcm):
+    def drop_audio(self):
+        """Discard the push to talk recording so far, and its early transcription."""
+        self.audio.clear()
+        if self.early is not None:
+            self.early.cancel()
+            self.early = None
+
+    def feed_early(self, payload):
+        if self.early is None:
+            try:
+                if not early_enabled(self.cfg):
+                    return
+                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+            except Exception:
+                return  # a bad setting or STT: transcribe at release as before
+        self.early.feed(payload, self.audio)
+
+    async def listen(self, pcm, early=None):
         try:
             failure = None
-            # Silence is never transcribed (nor sent to a cloud speech service).
-            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
+            text = None
+            if early is not None:
+                # Started in the pause before release; None when they spoke
+                # again after it, or it failed: then transcribe it all.
+                text = await early.take()
+                if text is not None and self.telemetry:
+                    self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+            if text is None:
+                # Silence is never transcribed (nor sent to a cloud speech service).
+                text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
@@ -548,10 +614,13 @@ class Session:
                             and cap <= ts
                         ):
                             f.meta["captured"] = float(cap)
+                # Readers wake on a push; this frame may only match now that
+                # its capture time is known (_settle, ring.shows_after).
+                self.ring.notify()
             case "input.audio.end":
                 if self.audio_overflow:
                     self.audio_overflow = False
-                    self.audio.clear()
+                    self.drop_audio()
                     await self.emit(
                         "error",
                         code="audio",
@@ -563,7 +632,7 @@ class Session:
                 # tap shorter than the mic's start-up sends no PCM, and a
                 # second utterance can end while the first is transcribing.
                 if self.transcription and not self.transcription.done():
-                    self.audio.clear()  # never prepend it to the next utterance
+                    self.drop_audio()  # never prepend it to the next utterance
                     await self.emit("error", code="audio_busy", message="Still transcribing, try again")
                     return
                 if not self.audio:
@@ -572,7 +641,8 @@ class Session:
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                early, self.early = self.early, None
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
@@ -693,11 +763,27 @@ class Session:
         )
 
     async def publish_tasks(self, completed=None, candidate=None):
-        for t in self.tasks.list():
-            data = self.describe(t)
-            if t.id == completed and candidate is not None and data["state"] == "done":
-                data["routine"] = candidate.payload()
-            await self.emit("task.updated", **data)
+        if self.ws is None:
+            return
+        # One connection per session: send each task once, then only when its
+        # state, stopped flag, origin or notes change. Titles never change, and
+        # a new note invalidates its task even when nothing else did.
+        async with self._publish_lock:
+            for note_id, key in self.tasks.note_targets_since(self._last_note_id):
+                if key is not None:
+                    self._published_tasks.pop(key, None)
+                self._last_note_id = note_id
+            for t in self.tasks.list():
+                version = (t.status, t.id in self.stopped, t.id in self.user_tasks)
+                routine = t.id == completed and candidate is not None
+                if not routine and self._published_tasks.get(t.id) == version:
+                    continue
+                data = self.describe(t)
+                if routine and data["state"] == "done":
+                    # Always sent, even when "done" already went out without it.
+                    data["routine"] = candidate.payload()
+                await self.emit("task.updated", **data)
+                self._published_tasks[t.id] = version
 
     @property
     def private_capture(self):
@@ -842,7 +928,13 @@ class Session:
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
         if routine is None and key is None and provider is None:
-            intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
+            # Browser shortcuts need the app input goes to: the target, else
+            # the app the client reports in front (None when it does not say).
+            front = self.state.get("frontmost_app")
+            app = self.target_app or (front if isinstance(front, str) else None)
+            intent = instant.match(
+                text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
+            )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
         self.require_key(provider or self.cfg.provider)
@@ -874,6 +966,18 @@ class Session:
             if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, 5):
                 raise ValueError("waiting for a fresh frame")
             self.fresh_after = None
+
+    async def _cancelled_job(self, t):
+        # Closing Live can cancel a job through its delegate watcher.
+        # Explicit Stop and session shutdown already finish it in stop().
+        if self.stopping or self.job is not asyncio.current_task() or self.current != t.id:
+            return
+        self.stopped.add(t.id)
+        self.tasks.done(t.id)
+        self.current = None
+        with suppress(Exception):  # a disconnected client must not mask cancellation
+            await self.label("Listening")
+            await self.publish_tasks()
 
     async def plan(self, b, t, routine=None):
         candidate = None
@@ -920,7 +1024,7 @@ class Session:
                     candidate = b.recording.candidate(result.status)
             else:
                 message = failure_message(result)
-                self.tasks.note(result.summary if result.status == "unverified" and result.summary else message, t.id)
+                self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
@@ -928,7 +1032,11 @@ class Session:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
+            log(f"task {t.id} timeout: {message}")
             await self.emit("error", code="timeout", message=message)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
@@ -938,7 +1046,7 @@ class Session:
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
-        message = f"Task failed: {redact(f'{type(exc).__name__}: {exc}')}"[:300]
+        message = f"Task failed: {error_text(exc)}"[:300]
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
         log(f"task {t.id} failed: {message}")
@@ -978,6 +1086,8 @@ class Session:
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
+        b = None
+        status = "stopped"
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
@@ -1005,21 +1115,41 @@ class Session:
                 )
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+            else:
+                status = "done"
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             await self.emit("error", code="instant", message=str(exc))
         except TimeoutError:
+            status = "timeout"
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
         except Exception as exc:
+            status = "error"
             await self.task_crashed(t, exc)
+        finally:
+            if self.telemetry:
+                self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
+
+    def _log_instant(self, kind, status, timings):
+        # Omit arguments, client errors and the placeholder model timestamps from raw().
+        try:
+            for timing in timings:
+                safe = replace(timing, command=kind, extra={}, headers_t=None, line_start_t=None)
+                self.telemetry.event("timing", **safe.to_dict())
+            self.telemetry.event("run_done", status=status, summary=kind, turns=0, commands=len(timings))
+        except OSError:
+            log("Could not record instant command timings")
 
     # ------------------------------------------------------------- live mode
     async def live_start(self, provider=None, speak=False):
@@ -1068,10 +1198,12 @@ class Session:
             await self.emit("live.state", on=False, provider=redact(name), error=reason)
             raise LiveStartError(reason) from None
         self.live = agent
-        self.audio.clear()
+        self.drop_audio()
         self.audio_overflow = False
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
-        await self.label("Listening")
+        # Listening tells clients to drop pending commands and release held input.
+        if not self.turn_busy():
+            await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False):
         agent, self.live = self.live, None
@@ -1114,6 +1246,29 @@ class Session:
         await self.live_stop()
         await self.stop(False)
 
+    @contextmanager
+    def live_turn(self):
+        """Hold the one acting turn for a whole Live batch: every line of one
+        `act` or `draw` call, the target lookups between them, the safety gate
+        and any confirmation the user has not answered yet.
+
+        Yields False when the turn is taken (a planner task, an instant
+        command, an insert, another Live batch, or a stop in progress). The
+        task that holds it may call live_act again inside it.
+        """
+        owner = asyncio.current_task()
+        if self.acting and self.acting_owner is owner:
+            yield True
+            return
+        if self.turn_busy():
+            yield False
+            return
+        self.acting, self.acting_owner = True, owner
+        try:
+            yield True
+        finally:
+            self.acting, self.acting_owner = False, None
+
     async def live_act(self, lines):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
@@ -1122,10 +1277,9 @@ class Session:
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
         """
-        if self.turn_busy():
-            return ["busy: a delegated task is running (task stop to cancel it)"]
-        self.acting = True
-        try:
+        with self.live_turn() as held:
+            if not held:
+                return ["busy: another action is running (task stop to cancel it)"]
             self.validate_mode(self.mode)
             if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
                 return ["denied: " + DryRunOnly.MESSAGE]
@@ -1134,8 +1288,6 @@ class Session:
                 return await self.brain().raw(lines)
             finally:
                 await self.label("Listening")
-        finally:
-            self.acting = False
 
     async def insert_answer(self, text):
         """Type an answer Freefall gave into the focused field: one `type`
@@ -1176,24 +1328,31 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
-        cancelled = []
-        self.audio.clear()
-        self.audio_overflow = False
-        if self.live is not None:
-            self.live.cancel_tools()
-        self.fresh_after = self.clock.now()
-        for job in (self.transcription, self.job):
-            if job and not job.done() and job != asyncio.current_task():
-                job.cancel()
-                cancelled.append(job)
-        # Cancel both before waiting so the planner cannot send another
-        # command while the speech recognizer closes.
-        await asyncio.gather(*cancelled, return_exceptions=True)
-        if self.current:
-            self.stopped.add(self.current)
-            self.tasks.done(self.current)
-            self.current = None
-        self.stopping = False
+        try:
+            cancelled = []
+            self.drop_audio()
+            self.audio_overflow = False
+            if self.live is not None:
+                # Live act/draw/delegate tools, not the one calling stop (the
+                # Live `task stop` tool runs this and must finish it).
+                cancelled += self.live.cancel_tools()
+            self.fresh_after = self.clock.now()
+            for job in (self.transcription, self.job):
+                if job and not job.done() and job != asyncio.current_task():
+                    job.cancel()
+                    cancelled.append(job)
+            # Cancel all before waiting so the planner cannot send another
+            # command while the speech recognizer closes, and a Live batch
+            # has let go of the turn before the next request is accepted.
+            await asyncio.gather(*cancelled, return_exceptions=True)
+            if self.current:
+                self.stopped.add(self.current)
+                self.tasks.done(self.current)
+                self.current = None
+        finally:
+            # Never leave the session busy for good, even when the caller is
+            # cancelled while waiting.
+            self.stopping = False
         if notify:
             await self.label("Paused")
             await self.publish_tasks()

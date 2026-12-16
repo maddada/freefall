@@ -54,7 +54,18 @@ def resample(pcm: bytes, src: int, dst: int) -> bytes:
     s = array.array("h")
     s.frombytes(pcm)
     n = int(len(s) * dst / src)
-    out = array.array("h", [0] * n)
+    if src > dst > 0 and src % dst == 0:
+        # Every output lands on an input sample. Keep the same floor length.
+        step = src // dst
+        return s[: n * step : step].tobytes()
+    out = array.array("h", [0]) * n
+    if 2 * src == 3 * dst:
+        # 24 kHz to 16 kHz: each triple yields its first sample and the midpoint
+        # of the other two. A trailing pair contributes only its first sample.
+        out[::2] = s[:-1:3]
+        for i, a, b in zip(range(1, n, 2), s[1::3], s[2::3]):
+            out[i] = int((a + b) / 2)  # truncate toward zero, including negative halves
+        return out.tobytes()
     for i in range(n):
         pos = i * src / dst
         j = int(pos)

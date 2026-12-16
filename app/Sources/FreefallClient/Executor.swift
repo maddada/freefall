@@ -559,7 +559,7 @@ public final class Executor {
             return t
         }
         if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
-        return nil
+        return ApplicationNames.installed(name)
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
@@ -616,8 +616,8 @@ public final class Executor {
 
     /// `open "name"`: no input events. Dry-run resolves and reports only.
     /// Background opens without bringing anything forward; drive brings it
-    /// forward. A session with a target app opens only that app. What the
-    /// brain gets back is the kind (app or folder), never another app's name.
+    /// forward. A session with a target app opens only that app. Drive
+    /// reports only the opened app's display name for verification.
     func open(_ name: String) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
@@ -673,7 +673,12 @@ public final class Executor {
             case .folder: break
             }
         }
-        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: ["open": kind])
+        var observed = ["open": kind]
+        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
+           let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
+            observed["opened_app"] = app.localizedName
+        }
+        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
     }
 
     // MARK: - copy X Y W H

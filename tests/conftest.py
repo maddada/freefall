@@ -92,6 +92,7 @@ GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_c
 def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     import brain_host
 
+    from freefall.safety import gate
     from freefall.safety.gate import SafetyGate
 
     gate_test = request.node.nodeid.replace("\\", "/").startswith(GATE_TESTS)
@@ -99,8 +100,33 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         brain_host.as_brain_host(monkeypatch, "macos")
     problems: list[str] = []
     original = SafetyGate.__init__
+    original_combo = SafetyGate._combo
+
+    def always_asks(keys: set[str], confirm: list[set[str]], send: list[set[str]]) -> str | None:
+        if any(c <= keys for c in confirm):
+            return "deletes"
+        return "sends" if any(c <= keys for c in send) else None
+
+    def combo(self, keys: set[str]):
+        # A gate without a platform takes the OS running the test. When a key
+        # combo is a delete or send shortcut on one OS and not on the other
+        # (Cmd+Return sends on a Mac; on Windows cmd is the Windows key), the
+        # test passes on one runner and fails on the other, so it must name
+        # the platform and the brain host. A test that pins the brain's OS
+        # (as_brain_host, or its own sys for the key module) runs the same
+        # everywhere.
+        if getattr(self, "_test_platformless", False) and not brain_host.pinned():
+            mac = always_asks(keys, gate.CONFIRM_COMBOS, gate.SEND_COMBOS)
+            pc = always_asks(keys, gate.CONFIRM_COMBOS + gate.WINDOWS_CONFIRM_COMBOS, gate.WINDOWS_SEND_COMBOS)
+            if mac != pc:
+                problems.append(
+                    f"a SafetyGate without a platform checks {'+'.join(sorted(keys))}, which asks on one OS "
+                    "and not the other: pass platform= and call brain_host.as_brain_host(monkeypatch, platform)"
+                )
+        return original_combo(self, keys)
 
     def checked(self, *args, platform=None, **kw):
+        self._test_platformless = platform is None
         if platform is None:
             if gate_test:
                 problems.append("a SafetyGate without a platform: pass platform=, or platform in session.create")
@@ -118,6 +144,7 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         original(self, *args, platform=platform, **kw)
 
     monkeypatch.setattr(SafetyGate, "__init__", checked)
+    monkeypatch.setattr(SafetyGate, "_combo", combo)
     yield
     if problems:
         pytest.fail("this test depends on the OS it runs on:\n  " + "\n  ".join(sorted(set(problems))))

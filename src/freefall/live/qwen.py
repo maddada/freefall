@@ -35,6 +35,7 @@ class QwenOmniBackend(OpenAIRealtimeBackend):
     audio_rate = 16_000
     prefers_crops = False
     vendor = "qwen"
+    function_call_event = "response.function_call_arguments.done"
 
     def url(self) -> str:
         return self.base_url.replace("https://", "wss://", 1) + f"/realtime?model={self.model}"

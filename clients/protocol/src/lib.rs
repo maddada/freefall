@@ -1,6 +1,13 @@
-//! Client <-> brain wire contract, v1. The source of truth is
-//! `protocol/freefall-protocol.v1.json`; `clients/core/tests/spec.rs` checks this file
-//! against it.
+//! Client <-> brain wire contract, v1, shared by the Rust clients and the
+//! Rust brain. The source of truth is `protocol/freefall-protocol.v1.json`;
+//! `clients/core/tests/spec.rs` checks the client side of this file against
+//! it and `clients/protocol/tests/spec.rs` the brain side ([`brain`]).
+//!
+//! The client payload types below are what the Windows and Linux clients
+//! send (a subset of each schema). [`brain`] holds what the brain receives:
+//! every field of every client-to-brain payload.
+
+pub mod brain;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

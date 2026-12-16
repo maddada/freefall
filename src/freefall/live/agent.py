@@ -259,6 +259,11 @@ class LiveAgent:
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
+        # Answers to finished calls by id (the newest 64): a call the
+        # server delivers again, after a reconnect, gets its answer again
+        # and never runs a second time.
+        self._answered: dict[str, dict] = {}
+        self.repeated_calls = 0
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
         self.act_lock = asyncio.Lock()
@@ -287,9 +292,16 @@ class LiveAgent:
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
 
-    def cancel_tools(self) -> None:
-        for t in list(self.tasks):
+    def cancel_tools(self) -> list[asyncio.Task]:
+        """Cancel the running tool calls and return them, so a caller can wait
+        until they have let go of the session. The calling task is left
+        alone: `task stop` is itself a tool and has to finish Session.stop
+        and send its reply."""
+        caller = asyncio.current_task()
+        cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
+        for t in cancelled:
             t.cancel()
+        return cancelled
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
@@ -380,6 +392,14 @@ class LiveAgent:
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
+            if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
+                # The same call again (a reconnect that resends it): never a
+                # second click. A running call answers when it finishes.
+                self.repeated_calls += 1
+                self.trace.append({"t": round(s.clock.now(), 3), "repeated_call": ev.name})
+                if ev.call_id in self._answered:
+                    await self._reply(ev, self._answered[ev.call_id])
+                return
             t = asyncio.create_task(self._tool(ev))
             self.tasks.add(t)
             if ev.call_id:
@@ -389,6 +409,8 @@ class LiveAgent:
                 self.tasks.discard(task)
                 if cid:
                     self._cancelled_calls.discard(cid)
+                    # Cancelled before it answered: still never run again.
+                    self._answered.setdefault(cid, {"ok": False, "error": "cancelled"})
                     if self._tool_tasks.get(cid) is task:
                         self._tool_tasks.pop(cid, None)
 
@@ -467,6 +489,10 @@ class LiveAgent:
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
+        if ev.call_id:
+            self._answered[ev.call_id] = result
+            while len(self._answered) > 64:
+                self._answered.pop(next(iter(self._answered)))
         try:
             await self.backend.send_tool_result(ev.call_id, ev.name, result)
         except Exception as exc:
@@ -544,16 +570,26 @@ class LiveAgent:
             return {"ok": False, "error": "no lines"}
         done: list[str] = []
         async with self.act_lock:
-            for line in lines[:12]:
-                resolved, err = await self._resolve_line(line.strip())
-                if err:
-                    return {"ok": False, "done": done, "error": err}
-                out = await self.s.live_act([resolved])
-                status = out[-1] if out else "no result"
-                done.append(status)
-                self.last_act_t = self.s.clock.now()
-                if act_failed(status):
-                    return {"ok": False, "done": done, "error": status}
+            # One turn for the whole batch: a typed request, an instant
+            # command or a delegated task cannot start between two lines
+            # (while the next target is looked up) and act in the middle.
+            with self.s.live_turn() as held:
+                if not held:
+                    return {
+                        "ok": False,
+                        "done": done,
+                        "error": "busy: another action is running (task stop to cancel it)",
+                    }
+                for line in lines[:12]:
+                    resolved, err = await self._resolve_line(line.strip())
+                    if err:
+                        return {"ok": False, "done": done, "error": err}
+                    out = await self.s.live_act([resolved])
+                    status = out[-1] if out else "no result"
+                    done.append(status)
+                    self.last_act_t = self.s.clock.now()
+                    if act_failed(status):
+                        return {"ok": False, "done": done, "error": status}
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -592,7 +628,8 @@ class LiveAgent:
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
-        answers = await asyncio.wait_for(self.decider.decide([q], images=[frame]), 8)
+        async with asyncio.timeout(8):
+            answers = await self.decider.decide([q], images=[frame])
         self.metrics.decisions += 1
         p = answers[0].probability if answers else None
         if p is None:
@@ -629,7 +666,7 @@ class LiveAgent:
         if op == "stop":
             await s.stop()
             return {"ok": True}
-        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.list()][-8:]}
+        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
 
     async def _watch_delegate(self, task_id: int) -> None:
         job = self.s.job

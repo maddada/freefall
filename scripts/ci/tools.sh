@@ -9,6 +9,17 @@
 # macOS on Apple silicon and Linux x86_64 (the CI runners and dev Macs).
 set -eu
 
+# No argument retains the full setup for direct callers.
+tool=${1-all}
+case "$tool" in
+  all|python|gitleaks|actionlint|cargo-deny) ;;
+  *) echo "tools.sh: unknown tool: $tool" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  echo "usage: tools.sh [all|python|gitleaks|actionlint|cargo-deny]" >&2
+  exit 2
+fi
+
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 TOOLS="$ROOT/.tools"
 BIN="$TOOLS/bin"
@@ -63,16 +74,19 @@ fetch() {
 
 # binary <name> <version> <url> <sha256> <path of the binary inside the archive>
 binary() {
+  if [ "$tool" != all ] && [ "$tool" != "$1" ]; then return 0; fi
   stamp="$BIN/.$1-$2"
   if [ -x "$BIN/$1" ] && [ -f "$stamp" ]; then return 0; fi
   archive=$(basename "$3")
   fetch "$3" "$4" "$archive"
-  rm -rf "$CACHE/unpack"
-  mkdir -p "$CACHE/unpack"
-  tar -xzf "$CACHE/$archive" -C "$CACHE/unpack" "$5"
-  mv "$CACHE/unpack/$5" "$BIN/$1"
+  # Different make prerequisites can now run in parallel.
+  unpack="$CACHE/unpack-$1"
+  rm -rf "$unpack"
+  mkdir -p "$unpack"
+  tar -xzf "$CACHE/$archive" -C "$unpack" "$5"
+  mv "$unpack/$5" "$BIN/$1"
   chmod 0755 "$BIN/$1"
-  rm -rf "$CACHE/unpack" "$BIN/.$1-"*
+  rm -rf "$unpack" "$BIN/.$1-"*
   touch "$stamp"
   echo "installed $1 $2"
 }
@@ -88,6 +102,7 @@ binary cargo-deny "$CARGO_DENY_VERSION" \
   "$DENY_SHA" "cargo-deny-${CARGO_DENY_VERSION}-${DENY_TRIPLE}/cargo-deny"
 
 # Python tools: a venv of their own, hashes required.
+if [ "$tool" != all ] && [ "$tool" != python ]; then exit 0; fi
 REQS="$ROOT/scripts/ci/requirements-tools.txt"
 VENV="$TOOLS/venv"
 want=$(sha256_of "$REQS")

@@ -169,7 +169,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if best < threshold:
         return None
     if ordinal is None:
-        s, c = max(scored, key=lambda sc: (sc[0], -sc[1].get("y", 0)))
+        # Equal matches: what sits in an open menu, popover, sheet or dialog
+        # wins (it is on top; the one behind may be covered), then the higher.
+        s, c = max(scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), -sc[1].get("y", 0)))
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count
@@ -301,7 +303,8 @@ class Resolver:
             options=options,
         )
         try:
-            answers = await asyncio.wait_for(self.chooser.decide([q]), 6)
+            async with asyncio.timeout(6):
+                answers = await self.chooser.decide([q])
         except Exception:
             return None
         a = answers[0] if answers else None
@@ -355,7 +358,8 @@ class Resolver:
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:
-                pt = await asyncio.wait_for(self.grounder.locate(target, frame), 15)
+                async with asyncio.timeout(15):
+                    pt = await self.grounder.locate(target, frame)
             except Exception:
                 pt = None
             if pt:

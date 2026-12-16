@@ -61,6 +61,16 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
     let mut out = Vec::with_capacity(w * h * 3);
     for y in 0..h {
         let row = &data[y * stride..y * stride + w * bytes];
+        // The common X11 and PipeWire layouts already have byte-sized channels.
+        // Drop the fourth byte without assembling a word and decoding three masks per pixel.
+        if f == PixelFormat::BGRX {
+            out.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+            continue;
+        }
+        if f == PixelFormat::RGBX {
+            out.extend(row.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+            continue;
+        }
         for px in row.chunks_exact(bytes) {
             let mut v = 0u32;
             for (i, b) in px.iter().enumerate() {
@@ -184,6 +194,31 @@ pub const JPEG_QUALITY: u8 = 70;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_layouts_ignore_alpha_and_padding_between_rows() {
+        let data = [
+            1, 2, 3, 91, 4, 5, 6, 92, 81, 82, 83, // two pixels and three padding bytes
+            7, 8, 9, 93, 10, 11, 12, 94, // no padding after the last row
+        ];
+        for (format, expected) in [
+            (PixelFormat::BGRX, [3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]),
+            (PixelFormat::RGBX, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+        ] {
+            assert_eq!(to_rgb(&data, 2, 2, 11, format).unwrap(), expected);
+            assert!(to_rgb(&data[..18], 2, 2, 11, format).is_err());
+            assert!(to_rgb(&data, 2, 2, 7, format).is_err());
+        }
+    }
+
+    #[test]
+    fn packed_bgr_keeps_its_three_byte_pixels() {
+        let bgr = PixelFormat {
+            bits_per_pixel: 24,
+            ..PixelFormat::BGRX
+        };
+        assert_eq!(to_rgb(&[1, 2, 3, 4, 5, 6], 2, 1, 6, bgr).unwrap(), [3, 2, 1, 6, 5, 4]);
+    }
 
     #[test]
     fn converts_x11_and_pipewire_layouts() {

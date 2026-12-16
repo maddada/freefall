@@ -36,6 +36,7 @@ pub mod atspi;
 pub mod ax;
 pub mod control;
 pub mod display;
+pub mod focus;
 pub mod input;
 pub mod keysyms;
 pub mod monitor;

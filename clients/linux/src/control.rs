@@ -310,8 +310,9 @@ struct Live {
     last_frame: Option<Instant>,
     /// The last capture error shown, so a failing screen is reported once.
     capture_error: Option<String>,
-    /// Confirmations shown to the user, with when they turn into a no.
-    confirms: HashMap<String, Instant>,
+    /// Confirmations shown to the user, with when they turn into a no and
+    /// the window that had focus when they were asked.
+    confirms: HashMap<String, (Instant, Option<crate::focus::Focus>)>,
 }
 
 /// Which backends a session uses: the real Linux ones or the fakes.
@@ -534,13 +535,14 @@ impl State {
         l.results_seen = l.client.results.len();
         for r in l.client.take_confirms() {
             let wait = confirm_wait(r.countdown_s);
-            l.confirms.insert(r.confirm_id.clone(), Instant::now() + wait);
+            l.confirms
+                .insert(r.confirm_id.clone(), (Instant::now() + wait, crate::focus::current()));
             emit(json!({ "ev": "confirm", "id": r.confirm_id, "summary": r.summary, "countdown": wait.as_secs_f64() }));
         }
         let expired: Vec<String> = l
             .confirms
             .iter()
-            .filter(|(_, t)| t.elapsed() > Duration::ZERO)
+            .filter(|(_, (t, _))| t.elapsed() > Duration::ZERO)
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
@@ -652,8 +654,14 @@ impl State {
             }
             Cmd::Confirm { id, approved } => {
                 if let Some(l) = self.session.as_mut()
-                    && l.confirms.remove(&id).is_some()
+                    && let Some((_, focus)) = l.confirms.remove(&id)
                 {
+                    if approved && let Some(focus) = focus {
+                        // Answering moved focus to the app; the step needs it where it was.
+                        if crate::focus::restore(&focus).is_ok() {
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                    }
                     let _ = l.client.confirm_reply(&id, approved);
                     emit(json!({ "ev": "confirm_done", "id": id, "approved": approved }));
                 }

@@ -175,10 +175,12 @@ pub fn keymap(spare: &[u32]) -> String {
     let mut codes = String::new();
     let mut symbols = String::new();
     let mut modmap: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    let keys = US
-        .iter()
-        .map(|&(code, lower, upper)| (code + 8, lower, upper))
-        .chain(spare.iter().enumerate().map(|(i, sym)| (FIRST_SPARE + i as u32, *sym, 0)));
+    let keys = US.iter().map(|&(code, lower, upper)| (code + 8, lower, upper)).chain(
+        spare
+            .iter()
+            .enumerate()
+            .map(|(i, sym)| (FIRST_SPARE + i as u32, *sym, 0)),
+    );
     for (code, sym, upper) in keys {
         codes.push_str(&format!("    <K{code}> = {code};\n"));
         if upper == 0 {

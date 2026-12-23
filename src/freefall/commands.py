@@ -41,6 +41,7 @@ from typing import Any, Union
 from . import draw
 from .act.keys import MODIFIERS, normalize_key, parse_combo
 from .open_links import link_error
+from .typed_text import remember as remember_typed
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
 INK_VERBS = draw.DRAW_VERBS
@@ -350,6 +351,7 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
     else:
         args["text"] = text
+        remember_typed(text)  # written down only as its length (typed_text.py)
         line = f"type #{n} {quote(text)}"
     return Command(kind, args, line, index, source=raw if raw != line else None)
 
@@ -434,6 +436,8 @@ def parse_line(
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
             if error := link_error(text):
                 return bad(error)
+        if verb == "type":
+            remember_typed(text)  # written down only as its length (typed_text.py)
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -708,8 +712,9 @@ def coordinate_space(provider, override: str | None = None) -> str:
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
     model = model.lower()
-    # Qwen3-VL uses relative coordinates. Qwen2.5-VL uses pixels.
+    # Qwen3-VL, Qwen3.5 and Holo3 (H Company's Qwen3.5 fine-tune, e.g.
+    # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels.
     name = model.rsplit("/", 1)[-1]
-    if re.match(r"qwen3-vl(?:$|[:-])", name):
+    if re.match(r"(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
         return NORM1000
     return NORM1000 if "gemini" in model else PIXELS

@@ -16,8 +16,10 @@
 //! - VERBOSE: whitespace and comments outside a class are dropped here.
 //! - `$` without MULTILINE: Python's also matches before a final line feed
 //!   (`(?=\n?\z)`); Rust's only at the end. `\Z` is Python's end of text (`\z`).
+//! - `\S` outside a class is anything but Python's `\s`; an atomic group
+//!   `(?>...)` reads the same in both.
 //!
-//! Anything else Python-only (backreferences, named groups, `\W`, `\S`, `\D`, `\B`)
+//! Anything else Python-only (backreferences, named groups, `\W`, `\D`, `\B`, `\S` in a class)
 //! is refused with a panic at first use, which every test hits: a new
 //! construct in the Python patterns fails the build's tests, never silently.
 //! `tests/parity.rs` compares every letter's case folding and the whole
@@ -49,6 +51,11 @@ fn space() -> String {
 
 fn digit() -> String {
     format!("(?-i:[{DIGIT}])")
+}
+
+/// `\S`, `\W`, `\D` outside a class: the complement of Python's class.
+fn not_in(class: &str) -> String {
+    format!("(?-i:[^{class}])")
 }
 
 fn boundary() -> String {
@@ -101,9 +108,10 @@ pub fn translate(src: &str, flags: Flags) -> String {
                     'd' => out.push_str(&digit()),
                     'A' => out.push_str("\\A"),
                     'Z' => out.push_str("\\z"),
-                    'D' | 'W' | 'S' | 'B' | 'g' | 'N' => {
-                        panic!("pattern.rs does not translate \\{n} yet")
-                    }
+                    'S' => out.push_str(&not_in(SPACE)),
+                    'W' => out.push_str(&not_in(WORD)),
+                    'D' => out.push_str(&not_in(DIGIT)),
+                    'B' | 'g' | 'N' => panic!("pattern.rs does not translate \\{n} yet"),
                     d if d.is_ascii_digit() => panic!("backreference \\{d}: rewrite it without one"),
                     _ => {
                         out.push('\\');
@@ -121,7 +129,8 @@ pub fn translate(src: &str, flags: Flags) -> String {
                 out.push_str("(?");
                 i += 2;
                 match (chars.get(i), chars.get(i + 1)) {
-                    (Some(':' | '!' | '='), _) => {
+                    // `(?>...)`: an atomic group, the same in fancy-regex.
+                    (Some(':' | '!' | '=' | '>'), _) => {
                         out.push(chars[i]);
                         i += 1;
                     }
@@ -246,7 +255,7 @@ mod tests {
         assert_eq!(translate("a b # c\n d", v), "abd");
     }
 
-    /// Code-keeper's #206 finding: the extra letters Python's `[a-z]` folds
+    /// The #206 review finding: the extra letters Python's `[a-z]` folds
     /// under IGNORECASE go first, so a trailing `-` stays a literal and never
     /// becomes a range up to İ (which would hold `/`, `.`, digits and `~`).
     #[test]
@@ -276,6 +285,32 @@ mod tests {
         for no in ["~", "@", "\u{ad}", " "] {
             assert!(!re.is_match(no).unwrap(), "{no:?}");
         }
+    }
+
+    #[test]
+    fn complements_follow_pythons_classes() {
+        let m = |p: &str, t: &str| {
+            fancy_regex::Regex::new(&translate(p, Flags::default()))
+                .unwrap()
+                .is_match(t)
+                .unwrap()
+        };
+        // Python's \s has U+001C to U+001F and not U+200B.
+        assert!(m(r"\A\S\z", "a") && m(r"\A\S\z", "\u{200b}"));
+        assert!(!m(r"\A\S\z", " ") && !m(r"\A\S\z", "\u{1c}") && !m(r"\A\S\z", "\u{3000}"));
+        assert!(m(r"\A\W\z", "-") && !m(r"\A\W\z", "_") && !m(r"\A\W\z", "\u{e9}"));
+        assert!(m(r"\A\D\z", "a") && !m(r"\A\D\z", "\u{663}"));
+        // Case-insensitive patterns keep the class exact.
+        let i = Flags {
+            ignore_case: true,
+            ..Flags::default()
+        };
+        assert!(
+            !fancy_regex::Regex::new(&translate(r"\A\S\z", i))
+                .unwrap()
+                .is_match(" ")
+                .unwrap()
+        );
     }
 
     #[test]

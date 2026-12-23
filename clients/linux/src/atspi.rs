@@ -8,15 +8,17 @@
 //!   (and whose /proc start time matches) is walked. Other applications'
 //!   trees are never read: for them only the pid of the connection is asked.
 //! - Password text is never read: no Text call is made on it, and nothing
-//!   under it is walked or listed.
+//!   under it is walked or listed. The field itself is listed by role and
+//!   frame only (`privacy::SECURE_ROLE`), and whether it has focus is read
+//!   from its state set, so typing into it can be refused without a yes.
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
 use std::collections::HashMap;
 
-use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
+use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
-/// value is true for protected text, which is never listed.
+/// value is true for protected text, listed by role and frame only.
 pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
@@ -43,9 +45,27 @@ pub fn role(name: &str) -> (&'static str, bool) {
 /// as the name so a translated role name can not hide a password field).
 pub const ROLE_PASSWORD_TEXT: u32 = 40;
 
+/// AtspiRole values of a dialog, an alert and a file chooser: containers
+/// whose title and text are the context of the buttons in them (checked as
+/// well as the role names, which can be translated).
+pub const ROLE_ALERT: u32 = 2;
+pub const ROLE_DIALOG: u32 = 16;
+pub const ROLE_FILE_CHOOSER: u32 = 19;
+
+/// A dialog, alert or file chooser, by numeric role or role name. Web
+/// dialogs (role="dialog", role="alertdialog") map to these in browsers.
+pub fn is_dialog(role: u32, role_name: &str) -> bool {
+    matches!(role, ROLE_ALERT | ROLE_DIALOG | ROLE_FILE_CHOOSER) || is_dialog_name(role_name)
+}
+
+fn is_dialog_name(role_name: &str) -> bool {
+    matches!(role_name, "dialog" | "alert" | "file chooser")
+}
+
 /// AtspiStateType bits used here.
 pub mod state {
     pub const ENABLED: u32 = 8;
+    pub const FOCUSED: u32 = 12;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
     pub const VISIBLE: u32 = 30;
@@ -67,8 +87,13 @@ pub struct Accessible {
     pub text: Option<String>,
     /// STATE_ENABLED / STATE_SENSITIVE.
     pub enabled: bool,
+    /// STATE_FOCUSED.
+    pub focused: bool,
     /// Component.GetExtents mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// A dialog, alert or file chooser by its numeric role (`is_dialog`);
+    /// the role name is checked in `to_ax` too.
+    pub dialog: bool,
     pub children: Vec<Accessible>,
 }
 
@@ -86,8 +111,10 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         value: if secure { None } else { a.text.clone() },
         enabled: a.enabled,
         secure,
+        focused: a.focused,
         owner: Some(app),
         rect: a.rect,
+        dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
         children: if secure {
             Vec::new()
         } else {
@@ -161,6 +188,32 @@ pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
 /// Actions tried in order for `press #N`.
 pub const PRESS_ACTIONS: [&str; 6] = ["click", "press", "activate", "toggle", "jump", "open"];
+
+/// Index of the first `preferred` action of an element with `count`
+/// actions, matched on each action's untranslated name (Action.GetName).
+/// GetActions and GetLocalizedName give the desktop language's name
+/// ("Klicken" in German, "clicar" in Portuguese), which never matches the
+/// English list. `untranslated(i)` is None when GetName fails; that index
+/// then falls back to its name from GetActions, `localized[i]`.
+pub fn press_action_index(
+    count: usize,
+    localized: &[String],
+    mut untranslated: impl FnMut(i32) -> Option<String>,
+    preferred: &[&str],
+) -> Option<i32> {
+    let names: Vec<String> = (0..count)
+        .map(|i| {
+            untranslated(i as i32)
+                .or_else(|| localized.get(i).cloned())
+                .unwrap_or_default()
+                .to_lowercase()
+        })
+        .collect();
+    preferred
+        .iter()
+        .find_map(|p| names.iter().position(|n| n == p))
+        .map(|i| i as i32)
+}
 
 /// One listed element and the object it came from (for acting on it).
 #[derive(Debug, Clone, PartialEq)]
@@ -261,10 +314,21 @@ impl Walk<'_> {
             description: info.description.clone(),
             text,
             enabled,
+            focused: has_state(&info.states, state::FOCUSED),
             rect,
+            dialog: !secure && is_dialog(info.role, &info.role_name),
             children: Vec::new(),
         };
         if secure {
+            // Listed by role and frame only (focus #N, press #N, a confirmed
+            // type #N); its children are never asked for.
+            self.listed.push(Listed {
+                role: SECURE_ROLE.to_string(),
+                title: None,
+                label: None,
+                rect,
+                obj: obj.clone(),
+            });
             return Some(a);
         }
         self.listed.push(Listed {
@@ -316,6 +380,45 @@ pub fn read_tree(
     Ok((roots, w.listed))
 }
 
+/// Whether the focused element of `target` is password text; None when the
+/// app is not on the accessibility bus. Reads roles and states only: no text
+/// and no rects. A tree too big to finish, or a node that does not answer on
+/// the way to the focus, counts as a password field.
+pub fn focus_is_password(src: &mut dyn Source, target: TargetBinding, probe: &dyn ProcessProbe) -> Option<bool> {
+    let apps = target_apps(src, target, probe).ok()?;
+    if apps.is_empty() {
+        return None;
+    }
+    let mut queue: Vec<(ObjRef, usize)> = apps.into_iter().map(|a| (a, 0)).collect();
+    let mut seen = 0;
+    let mut unread = false;
+    while let Some((obj, depth)) = queue.pop() {
+        seen += 1;
+        if seen > MAX_NODES || depth > MAX_DEPTH {
+            return Some(true);
+        }
+        let Ok(info) = src.info(&obj) else {
+            unread = true;
+            continue;
+        };
+        if depth > 0 && !has_state(&info.states, state::SHOWING) {
+            continue;
+        }
+        if has_state(&info.states, state::FOCUSED) && info.secure() {
+            return Some(true);
+        }
+        if info.secure() {
+            continue;
+        }
+        for child in src.children(&obj).unwrap_or_default() {
+            if child.bus == obj.bus || src.pid(&child.bus) == Some(target.pid) {
+                queue.push((child, depth + 1));
+            }
+        }
+    }
+    Some(unread)
+}
+
 /// The listed object an element of the table refers to (same role, title,
 /// label and rect as the last walk saw).
 pub fn find<'a>(
@@ -337,6 +440,42 @@ pub mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn a_press_is_found_whatever_the_desktop_language() {
+        // #1142: GTK under LANG=de_DE names a button's action "Klicken" in
+        // GetActions; GetName(0) still says "click".
+        let localized = vec!["Klicken".to_string()];
+        let untranslated = |i: i32| (i == 0).then(|| "click".to_string());
+        assert_eq!(press_action_index(1, &localized, untranslated, &PRESS_ACTIONS), Some(0));
+
+        // A check box under pt_BR: "alternar" is "toggle", and the
+        // preferred order still holds across indexes.
+        let localized = vec!["alternar".to_string(), "clicar".to_string()];
+        let names = ["toggle", "click"];
+        let untranslated = |i: i32| names.get(i as usize).map(|n| n.to_string());
+        assert_eq!(press_action_index(2, &localized, untranslated, &PRESS_ACTIONS), Some(1));
+    }
+
+    #[test]
+    fn an_unknown_action_is_never_pressed_in_any_language() {
+        // "Löschen" is "delete": no press-like name, so nothing is chosen,
+        // even though it is action 0.
+        let localized = vec!["Löschen".to_string()];
+        let untranslated = |_: i32| Some("delete".to_string());
+        assert_eq!(press_action_index(1, &localized, untranslated, &PRESS_ACTIONS), None);
+        assert_eq!(press_action_index(0, &[], |_: i32| None, &PRESS_ACTIONS), None);
+    }
+
+    #[test]
+    fn a_failed_get_name_falls_back_to_the_listed_name() {
+        // An English desktop's listed names are the untranslated ones.
+        let localized = vec!["expand".to_string(), "Press".to_string()];
+        assert_eq!(
+            press_action_index(2, &localized, |_: i32| None, &PRESS_ACTIONS),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn a_terminal_is_not_a_text_field() {
         // The brain treats "field" as a text field that keeps focus; Return
         // in a terminal runs a command, so it gets its own role.
@@ -345,7 +484,7 @@ pub mod tests {
     }
 
     #[test]
-    fn protected_text_is_never_listed() {
+    fn protected_text_is_listed_by_role_and_frame_only() {
         let app = TargetBinding { pid: 3, start_time: 4 };
         let acc = |role: &str, name: &str, rect| Accessible {
             role_name: role.into(),
@@ -365,10 +504,64 @@ pub mod tests {
         let node = to_ax(&win, app);
         assert!(node.children[1].secure && node.children[1].value.is_none());
         let (table, _) = element_table(&[node], app, [300, 200]);
-        let names: Vec<_> = table.iter().map(|e| e.title.clone().unwrap()).collect();
-        assert_eq!(names, ["User", "Log in"]);
+        let names: Vec<_> = table
+            .iter()
+            .map(|e| (e.role.as_str(), e.title.clone(), e.value.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("field", Some("User".to_string()), None),
+                (SECURE_ROLE, None, None),
+                ("button", Some("Log in".to_string()), None)
+            ]
+        );
         assert_eq!(role("spin button"), ("slider", false));
         assert_eq!(role("unknown thing"), ("group", false));
+    }
+
+    #[test]
+    fn a_button_in_a_dialog_or_alert_carries_its_text() {
+        let app = TargetBinding { pid: 3, start_time: 4 };
+        let acc = |role: &str, name: &str, rect| Accessible {
+            role_name: role.into(),
+            name: name.into(),
+            enabled: true,
+            rect,
+            ..Default::default()
+        };
+        for (role_name, numeric) in [
+            ("dialog", false),
+            ("alert", false),
+            ("file chooser", false),
+            ("Dialogfenster", true),
+        ] {
+            let mut d = acc(role_name, "Delete report?", [0, 0, 300, 200]);
+            d.dialog = numeric; // a translated role name: the walk sets it from the numeric role
+            d.children = vec![
+                acc("label", "This cannot be undone.", [10, 10, 200, 20]),
+                acc("push button", "OK", [10, 100, 80, 20]),
+            ];
+            let mut win = acc("frame", "Reports", [0, 0, 300, 200]);
+            win.children = vec![acc("push button", "New", [200, 150, 80, 20]), d];
+            let (table, _) = element_table(&[to_ax(&win, app)], app, [300, 200]);
+            let by = |t: &str| {
+                table
+                    .iter()
+                    .find(|e| e.title.as_deref() == Some(t))
+                    .unwrap()
+                    .dialog
+                    .clone()
+            };
+            assert_eq!(
+                by("OK").as_deref(),
+                Some("Delete report? This cannot be undone."),
+                "{role_name}"
+            );
+            assert_eq!(by("New"), None, "{role_name}: outside the dialog");
+        }
+        assert!(is_dialog(ROLE_DIALOG, "Dialog") && is_dialog(ROLE_ALERT, "") && is_dialog(ROLE_FILE_CHOOSER, ""));
+        assert!(!is_dialog(23, "frame") && !is_dialog(39, "panel"));
     }
 
     /// A scripted AT-SPI bus: two applications, one of them the target.
@@ -629,26 +822,45 @@ pub mod tests {
         let (table, _) = freefall_client_core::privacy::element_table(&roots, target, [800, 600]);
         let rows: Vec<_> = table
             .iter()
-            .map(|e| {
-                (
-                    e.role.as_str(),
-                    e.title.clone().unwrap(),
-                    e.value.clone(),
-                    [e.x, e.y, e.w, e.h],
-                )
-            })
+            .map(|e| (e.role.as_str(), e.title.clone(), e.value.clone(), [e.x, e.y, e.w, e.h]))
             .collect();
         assert_eq!(
             rows,
             vec![
-                ("field", "Name".to_string(), Some("Ada".to_string()), [20, 20, 400, 48]),
-                ("button", "Go".to_string(), None, [20, 140, 160, 60]),
-                ("button", "Plug".to_string(), None, [20, 220, 160, 60]),
+                (
+                    "field",
+                    Some("Name".to_string()),
+                    Some("Ada".to_string()),
+                    [20, 20, 400, 48]
+                ),
+                // The password field: role and frame, no name, no value.
+                ("password", None, None, [20, 80, 400, 48]),
+                ("button", Some("Go".to_string()), None, [20, 140, 160, 60]),
+                ("button", Some("Plug".to_string()), None, [20, 220, 160, 60]),
             ]
         );
         let go = find(&listed, "button", Some(&"Go".to_string()), None, [20, 140, 160, 60]).unwrap();
         assert_eq!(go.obj, obj(":1.5", "/go"));
         assert!(find(&listed, "field", Some(&"Password".to_string()), None, [20, 80, 400, 48]).is_none());
+        let pw = find(&listed, "password", None, None, [20, 80, 400, 48]).unwrap();
+        assert_eq!(pw.obj, obj(":1.5", "/pw"));
+        let wire = serde_json::to_string(&table).unwrap();
+        assert!(!wire.contains("hunter2") && !wire.contains("Password") && !wire.contains("inner"));
+        // Not focused yet: typing lands nowhere secure; a click on it does.
+        use freefall_client_core::privacy::types_into_secure;
+        assert!(!types_into_secure(&roots, target, None));
+        assert!(types_into_secure(&roots, target, Some((30, 100))));
+        assert!(
+            !types_into_secure(&roots, target, Some((30, 30))),
+            "a click in the Name field"
+        );
+
+        // STATE_FOCUSED on the password field: typing lands there.
+        let mut bus = FakeBus::fixture();
+        bus.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] |= 1 << state::FOCUSED;
+        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        assert!(types_into_secure(&roots, target, None));
+        assert!(bus.text_reads.iter().all(|o| o.path != "/pw"), "still never read");
 
         // A reused pid (other start time) reads nothing at all.
         let mut bus = FakeBus::fixture();
@@ -658,6 +870,58 @@ pub mod tests {
         };
         let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
         assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+    }
+
+    #[test]
+    fn the_walk_marks_a_dialog_by_its_numeric_role() {
+        // A translated role name: the numeric role still makes it a dialog.
+        let mut bus = FakeBus::fixture();
+        bus.add(
+            obj(":1.5", "/dlg"),
+            "Dialogfenster",
+            ROLE_DIALOG,
+            "Delete report?",
+            [150, 150, 200, 100],
+            vec![obj(":1.5", "/dlg/msg"), obj(":1.5", "/dlg/ok")],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/dlg/msg"),
+            "label",
+            29,
+            "This cannot be undone.",
+            [160, 160, 150, 20],
+            vec![],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/dlg/ok"),
+            "push button",
+            43,
+            "OK",
+            [160, 200, 60, 20],
+            vec![],
+            None,
+        );
+        bus.nodes
+            .get_mut(&obj(":1.5", "/w"))
+            .unwrap()
+            .1
+            .push(obj(":1.5", "/dlg"));
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let dialog = |t: &str| {
+            table
+                .iter()
+                .find(|e| e.title.as_deref() == Some(t))
+                .unwrap()
+                .dialog
+                .clone()
+        };
+        assert_eq!(dialog("OK").as_deref(), Some("Delete report? This cannot be undone."));
+        assert_eq!(dialog("Go"), None);
     }
 
     #[test]

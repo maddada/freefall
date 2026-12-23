@@ -2,12 +2,14 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-debug app-stable brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
+.PHONY: app app-debug app-stable app-adhoc forget-signing brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
 
 help:
-	@echo "make app         Python brain + Freefall.app in one go (scripts/install.sh)"
+	@echo "make app         Python brain + Freefall.app in one go (scripts/install.sh), signed with a"
+	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
 	@echo "make app-debug   same, with a faster debug build of the app"
-	@echo "make app-stable  same, signed with a local identity so rebuilds keep macOS permissions"
+	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
+	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
 	@echo "make open        open app/build/Freefall.app"
 	@echo "make doctor      check permissions, keys and models, with fixes in plain words"
 	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
@@ -25,13 +27,23 @@ help:
 	@echo "make clean       remove .venv and build output"
 
 app:
-	scripts/install.sh
+	FREEFALL_SIGNING=stable scripts/install.sh
 
 app-debug:
-	scripts/install.sh --debug
+	FREEFALL_SIGNING=stable scripts/install.sh --debug
 
-app-stable:
-	FREEFALL_LOCAL_SIGN=1 scripts/install.sh
+# The old name: make app is stable now (public #831).
+app-stable: app
+
+app-adhoc:
+	FREEFALL_SIGNING=adhoc scripts/install.sh
+
+# Removes only what app/scripts/local-identity.sh made. macOS then asks for
+# the permissions again after the next build.
+forget-signing:
+	-security delete-keychain "$(HOME)/Library/Keychains/freefall-signing.keychain-db"
+	rm -f "$(HOME)/Library/Application Support/Freefall/signing-keychain.pass"
+	@echo "Removed the local signing identity. The next make app creates a new one, or use make app-adhoc."
 
 brain-only:
 	scripts/install.sh --brain
@@ -113,6 +125,7 @@ test-protocol: venv
 test-gate-parity: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_gate_parity_fixture.py
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-gate
+	cargo test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
 
 # The Rust brain's line parser against the Python parser, the same way.
 test-lines-parity: venv
@@ -216,10 +229,11 @@ ci-types: tools-python venv
 # The protocol schema is valid JSON Schema and every example in it validates,
 # and the brain's frames match it (tests/test_protocol_spec.py).
 ci-schema: venv
+	@mkdir -p .scratch  # --basetemp's parent: a fresh checkout has no .scratch yet
 	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py
 
 ci-python: venv
-	@mkdir -p .scratch/coverage
+	@mkdir -p .scratch/coverage  # also --basetemp's parent (.scratch)
 	$(PY) -m coverage run -m pytest $(PYTEST_ARGS)
 	@echo "line coverage (%), floor $(COV_FAIL_UNDER):"
 	$(PY) -m coverage report --format=total --fail-under=$(COV_FAIL_UNDER)
@@ -232,6 +246,8 @@ ci-rust: venv
 		echo "missing: rustup target add $(WINDOWS_TARGET) --toolchain $(RUST_TOOLCHAIN)"; exit 1; fi
 	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets --target $(WINDOWS_TARGET) -- -D warnings
 	FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
+	# The deny patterns' timing guard (debug builds skip it).
+	$(CARGO) test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
 
 # A bare @State attribute fails to build with the macOS 27 SDK under Command
 # Line Tools (it is a macro there whose plugin ships only with Xcode, #386).
@@ -248,18 +264,24 @@ ci-swift: ci-swift-lint
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-# Secrets anywhere in the git history (.gitleaksignore lists the one reviewed false positive).
+# Secrets anywhere in the git history (.gitleaksignore lists the reviewed false positives).
 ci-secrets: tools-gitleaks
 	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1
 
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
 # and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec
 # advisories, licenses and sources (crates.io only) with cargo-deny.
+# The ignore on the two calls that cover Pillow: CVE-2026-137940
+# (GHSA-rr9w-vmjp-9cg9, ImageMath crash), fixed upstream but in no release yet,
+# and Freefall never uses ImageMath (public #2860). Remove together
+# with the Pillow bump once a release with the fix ships; `gate.py
+# audit-ignores` fails once it does, or once the pin moves with the ignore left.
 ci-deps: tools-python tools-cargo-deny
 	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
-	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip -r .scratch/ci/pins.txt
+	$(TPY)/python scripts/ci/gate.py audit-ignores --pip-audit $(TPY)/pip-audit
+	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip --ignore-vuln CVE-2026-137940 -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
-		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/brain-lock.txt; fi
+		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip --ignore-vuln CVE-2026-137940 -r scripts/brain-lock.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
 

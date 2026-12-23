@@ -131,7 +131,8 @@ fn xvfb_end_to_end() {
         "the target's blue shows"
     );
 
-    // 4. Accessibility: the target only; the password is never listed.
+    // 4. Accessibility: the target only; the password field is listed by
+    // role and frame only, never its name or text.
     let mut ax = AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe));
     let size = [canvas.width, canvas.height];
     let tree = ax.tree(target, plan.region, size).unwrap();
@@ -145,6 +146,9 @@ fn xvfb_end_to_end() {
         !titles.contains(&"Password".into()),
         "password field listed: {titles:?}"
     );
+    let pw: Vec<_> = table.iter().filter(|e| e.role == "password").collect();
+    assert_eq!(pw.len(), 1, "the password field is listed by role: {table:?}");
+    assert!(pw[0].title.is_none() && pw[0].value.is_none());
     let dump = serde_json::to_string(&table).unwrap();
     assert!(!dump.contains("hunter2"), "the password text leaked");
 
@@ -224,12 +228,17 @@ fn xvfb_end_to_end() {
             private: Some("freefall-fixture".into()),
             fake: false,
             seconds: 20,
+            yes: false,
+            show_password_managers: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
         let hooks = RunHooks {
             target: real.target.unwrap_or(FAKE_TARGET),
             user_events: freefall_linux::user_monitor(monitor),
+            // Xvfb: a virtual screen, nothing of this computer.
+            consent: None,
+            owner_token: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

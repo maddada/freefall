@@ -37,6 +37,86 @@ private let right = CGRect(x: 832, y: 950, width: 680, height: 32)
     #expect(o == CGPoint(x: 586, y: 518))
 }
 
+// Public #1007 and #854: the box must land fully inside the visible frame
+// (NSScreen.visibleFrame: no menu bar, no notch strip, no Dock) of the screen
+// it opens on. All rects in AppKit screen coordinates.
+
+/// A 1920x1080 display (#1007): 25-point menu bar, Dock at the bottom.
+private let fullHD = (frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                      visible: CGRect(x: 0, y: 70, width: 1920, height: 985))
+/// The notched 14-inch MacBook Pro above: menu bar as tall as the notch, Dock at the bottom.
+private let notched = (frame: screen, visible: CGRect(x: 0, y: 60, width: 1512, height: 890))
+/// A 2560x1440 display above the 1920x1080 main one, with its own menu bar and no Dock.
+private let above = (frame: CGRect(x: -320, y: 1080, width: 2560, height: 1440),
+                     visible: CGRect(x: -320, y: 1080, width: 2560, height: 1415))
+
+private func floating(_ size: CGSize, on visible: CGRect) -> CGRect {
+    CGRect(origin: CommandBox.floatingOrigin(size: size, visibleFrame: visible), size: size)
+}
+
+@Test func onA1920x1080DisplayTheBoxStaysUnderTheMenuBar() {
+    let v = fullHD.visible
+    #expect(CommandBox.maxHeight(visibleFrame: v) == 937)
+    // The floating box: centred, 12 points under the menu bar.
+    #expect(floating(CGSize(width: 360, height: 608), on: v) == CGRect(x: 780, y: 435, width: 360, height: 608))
+    // At its tallest it still fits, gap included.
+    let tallest = floating(CGSize(width: 360, height: CommandBox.maxHeight(visibleFrame: v)), on: v)
+    #expect(CommandBox.fits(tallest, in: v))
+    #expect(tallest.maxY == v.maxY - 12)
+    // #1007: the box with its top in the menu bar does not fit, and is moved
+    // down just enough; nothing else changes.
+    let underMenuBar = CGRect(x: 1500, y: 1080 - 700, width: 360, height: 700)
+    #expect(!CommandBox.fits(underMenuBar, in: v))
+    let moved = CommandBox.clamped(underMenuBar, to: v)
+    #expect(moved == CGRect(x: 1500, y: 1055 - 700, width: 360, height: 700))
+    #expect(CommandBox.fits(moved, in: v))
+    // Past the right edge (an icon at the far right).
+    #expect(CommandBox.clamped(CGRect(x: 1700, y: 300, width: 360, height: 600), to: v).minX == 1560)
+    // A box placed from a stale, too tall size shrinks from the bottom: the ask field stays at the top.
+    let huge = CommandBox.clamped(CGRect(x: 780, y: 0, width: 360, height: 1200), to: v)
+    #expect(huge == CGRect(x: 780, y: 70, width: 360, height: 985))
+}
+
+@Test func onANotchedLaptopTheBoxStaysClearOfTheNotchAndMenuBar() throws {
+    let v = notched.visible
+    let notch = try #require(CommandBox.notch(leftArea: left, rightArea: right))
+    #expect(CommandBox.maxHeight(visibleFrame: v) == 842)
+    let box = floating(CGSize(width: 360, height: CommandBox.maxHeight(visibleFrame: v)), on: v)
+    #expect(CommandBox.fits(box, in: v) && !box.intersects(notch))
+    #expect(box == CGRect(x: 576, y: 96, width: 360, height: 842))
+    // A popover under an icon near the right edge, taller than the screen.
+    let tall = CommandBox.clamped(CGRect(x: 1200, y: 950 - 1100, width: 360, height: 1100), to: v)
+    #expect(tall == CGRect(x: 1152, y: 60, width: 360, height: 890))
+    #expect(!tall.intersects(notch))
+    // The #854 report: a short popover whose header went behind the menu bar.
+    let short = CGRect(x: 1100, y: 982 - 420, width: 360, height: 420)
+    #expect(!CommandBox.fits(short, in: v))
+    #expect(CommandBox.clamped(short, to: v).maxY == 950)
+}
+
+@Test func withASecondDisplayAboveTheMainOneTheBoxOpensOnTheOneWithThePointer() {
+    let screens = [fullHD, above]  // main first, as NSScreen.screens
+    #expect(CommandBox.visibleFrame(at: CGPoint(x: 100, y: 2000), screens: screens) == above.visible)
+    #expect(CommandBox.visibleFrame(at: CGPoint(x: 500, y: 500), screens: screens) == fullHD.visible)
+    #expect(CommandBox.visibleFrame(at: CGPoint(x: -300, y: 2519), screens: screens) == above.visible)  // top-left corner
+    #expect(CommandBox.visibleFrame(at: CGPoint(x: 5000, y: 5000), screens: screens) == fullHD.visible)  // off every display: main
+    #expect(CommandBox.visibleFrame(at: .zero, screens: []) == nil)
+    // On the upper display: under its own menu bar, not on the main display.
+    let v = above.visible
+    #expect(CommandBox.maxHeight(visibleFrame: v) == 1367)
+    let box = floating(CGSize(width: 360, height: 608), on: v)
+    #expect(box == CGRect(x: 780, y: 1875, width: 360, height: 608))
+    #expect(CommandBox.fits(box, in: v) && !box.intersects(fullHD.frame))
+    // A box on the main display that rose into the upper one comes back under the main menu bar.
+    let rose = CommandBox.clamped(CGRect(x: 1000, y: 900, width: 360, height: 400), to: fullHD.visible)
+    #expect(rose.maxY == 1055 && !rose.intersects(above.frame))
+    // One hanging off the upper display's left edge moves right onto it.
+    #expect(CommandBox.clamped(CGRect(x: -400, y: 1500, width: 360, height: 400), to: v).minX == -320)
+    // Everything fits within tolerance of a fractional backing scale, and nothing larger slips through.
+    #expect(CommandBox.fits(box.offsetBy(dx: 0, dy: v.maxY - box.maxY + 0.5), in: v))
+    #expect(!CommandBox.fits(box.offsetBy(dx: 0, dy: v.maxY - box.maxY + 2), in: v))
+}
+
 @Test func openShortcutDefaultsToShiftCommandSpaceAndKeepsAnExplicitNone() throws {
     #expect(CompanionSettings().open == Shortcut.defaultOpen)
     #expect(Shortcut.defaultOpen.display == "⇧⌘Space")

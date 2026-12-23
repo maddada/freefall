@@ -78,6 +78,32 @@ _RISKY_WORDS = (
     "оплачиваю|оплатите|покупка|покупки|купите|пароли|пароля|паролем|войдите|отпишитесь|отписка"  # ru
 )
 RISKY_I18N = re.compile(rf"\b({_RISKY_WORDS})\b", re.I)
+# Hindi typed in Latin script (Hinglish): send, delete or remove, buy, pay,
+# order and submit, each as the request or the button says it ("bhej do",
+# "hata dein", "kharidein", "bhugtan karein", "order karo"). English verbs
+# with karo ("send kar do", "delete karo", "login karo") already match as
+# English. Exact forms only: "bhejne wala" (sender), "kharida" (bought) and
+# "kharidari" (shopping) do not ask, and neither does putting a list in
+# order ("alphabetical order karo") or taking a popup, filter or banner off
+# the screen ("popup hatao"); "ye file hatao" still asks.
+SORTED_ORDER = "".join(
+    f"(?<!{w} )"
+    for w in ("alphabetical", "ascending", "descending", "reverse", "numerical", "chronological", "sahi", "ulta")
+)
+_OFF_SCREEN = "".join(
+    f"(?<!{w} )"
+    for w in ("popup", "pop-up", "filter", "filters", "ad", "ads", "banner", "notification", "overlay", "selection")
+)
+_HINGLISH_VERBS = (
+    r"bhej(?:o|iye|ein|en|na|do|de)|bhej\s+(?:do|de|dena|dijiye|dein|den)|"
+    r"mitao|mitaiye|mitayein|mitana|mitaa?\s+(?:do|de|dena|dijiye|dein|den)|"
+    rf"{_OFF_SCREEN}(?:hatao|hataiye|hatayein|hatana|hataa?\s+(?:do|de|dena|dijiye|dein|den))|"
+    r"khar(?:i|ee)d(?:o|iye|ein|en|na)|khar(?:i|ee)d\s+(?:lo|lijiye|len|lein|do|dijiye|dein)|"
+    rf"bhugtaa?n|{SORTED_ORDER}order\s+(?:place\s+)?"
+    r"(?:karo|kardo|karein|karen|kijiye|karna|kar\s+(?:do|dena|dijiye|dein|den))|"
+    r"jama\s+(?:karo|kardo|karein|karen|kijiye|kar\s+(?:do|dijiye|dein|den))"
+)
+RISKY_HINGLISH = re.compile(rf"\b(?:{_HINGLISH_VERBS})\b", re.I)
 RISKY_I18N_PLAIN = re.compile(
     "أرسل|ارسل|احذف|امسح|اشتر|ادفع|انشر|حذف|إرسال|ارسال|دفع|شراء|نشر|إزالة|ازالة|حوالة|"
     "تحويل الأموال|تحويل الاموال|تحويل المبلغ|تحويل مالي|"
@@ -189,11 +215,16 @@ def readings(text: str) -> list[str]:
     return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
 
 
-def _match(text: str) -> bool:
-    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
+def _match(text: str, hinglish: bool = True) -> bool:
+    return bool(
+        RISKY.search(text)
+        or RISKY_I18N.search(text)
+        or RISKY_I18N_PLAIN.search(text)
+        or (hinglish and RISKY_HINGLISH.search(text))
+    )
 
 
-def risky(text: str) -> bool:
+def risky(text: str, hinglish: bool = True) -> bool:
     """A risk word in `text`, after `normalize`, read four ways: as is,
     without combining marks (SUBMİT), and both with Cyrillic and Greek
     lookalike letters taken as the Latin ones they imitate. The marks are
@@ -202,12 +233,55 @@ def risky(text: str) -> bool:
 
     An underscore is read as a space: it is a word character, so the word
     boundary never found the word in an accessibility id such as
-    `send_button`, the only name an unlabelled icon button has."""
+    `send_button`, the only name an unlabelled icon button has.
+
+    `hinglish=False`: without the Latin-script Hindi verbs (RISKY_HINGLISH)."""
     n = normalize(text).replace("_", " ")
     for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
-        if _match(t) or _match(t.translate(_LOOKALIKES)):
+        if _match(t, hinglish) or _match(t.translate(_LOOKALIKES), hinglish):
             return True
     return False
+
+
+# Hindi in Latin script says "don't" with mat or nahi next to the verb: "mat
+# bhejo", "bhejna mat", "nahi bhejna". Such a phrase does not ask to do it,
+# so the request and typed-text check reads the text without it; the rest
+# still counts ("ruko mat, bhej do" asks). Only the Latin-script Hindi verbs
+# lose their ask this way: an English or Devanagari risk word asks as it
+# always did ("send mat karo", "delete nahi karna", "rukna nahi send kar
+# do"), since `risk_level` reads them on the whole text. "Mat" goes with the
+# verb after it in a "don't" form ("mat bhejo", "mat bhejna", "mat bhej
+# dena", not "ruko mat bhej do"), "nahi" with an infinitive after it ("nahi
+# bhejna", not "rukna nahi bhej do"), and either with the verb before it
+# when only helper words follow ("bhejna mat", "bhugtan mat karo"). So
+# "email bhejna mat bhoolna" (don't forget to send the email) asks, and a mat
+# that is a thing ("yoga mat kharido") is no "don't". "Na" is left out:
+# "bhej do na" means "do send it". Only the offline score reads this: the
+# names of what an action lands on (a Send button) are checked by `risky` as
+# they are, whatever the request says.
+_HELPERS = r"(?:\s+(?:kar|karo|karna|karein|karen|kijiye|do|de|dena|dijiye|dein|den))*"
+_TAIL = r"(?:\s+(?:hai|hain|ho|hoga|chahiye|abhi|please|plz|yaar|bhai))*"
+_NOT_A_THING = "".join(f"(?<!{w} )" for w in ("yoga", "mouse", "door", "bath", "gym", "floor", "table", "prayer"))
+_DONT_FORMS = (
+    r"bhej(?:o|iye|ein|en|na)|bhej\s+dena|mit(?:ao|aiye|ayein|ana)|mitaa?\s+dena|"
+    r"hat(?:ao|aiye|ayein|ana)|hataa?\s+dena|khar(?:i|ee)d(?:o|iye|ein|en|na)|khar(?:i|ee)d\s+lena|"
+    r"bhugtaa?n(?:\s+(?:karo|karein|karen|kijiye|karna))?|"
+    r"(?:order|jama)\s+(?:karo|karein|karen|kijiye|karna|kar\s+dena)"
+)
+_INFINITIVES = r"bhejna|mitana|hatana|khar(?:i|ee)dna|(?:bhugtaa?n|order|jama)\s+karna"
+_VERB_BEFORE = r"bhej(?:o|iye|ein|en|na)?|mit(?:aa?|ao|aiye|ayein|ana)|hat(?:aa?|ao|aiye|ayein|ana)|"
+_VERB_BEFORE += r"khar(?:i|ee)d(?:o|iye|ein|en|na)?|bhugtaa?n|order|jama"
+_NEGATED = re.compile(
+    rf"\b(?:{_VERB_BEFORE})\s+(?:mat|nahi|nahin){_HELPERS}(?={_TAIL}\s*(?:$|[^\w\s]))"
+    rf"|{_NOT_A_THING}\bmat\s+(?:{_DONT_FORMS})\b"
+    rf"|\bnahin?\s+(?:{_INFINITIVES})\b",
+    re.I,
+)
+
+
+def without_negations(text: str) -> str:
+    """`text` without its Hinglish "don't" phrases (`_NEGATED`)."""
+    return _NEGATED.sub(" ", normalize(text))
 
 
 def imperative(text: str) -> bool:
@@ -215,9 +289,11 @@ def imperative(text: str) -> bool:
 
 
 def risk_level(text: str, levels: int = 5) -> float:
-    """0 .. levels-1."""
+    """0 .. levels-1. A Hinglish "don't" phrase ("mat bhejo") does not count
+    (`without_negations`); every other risk word counts on the whole text, so
+    the score is never lower than without the Hinglish words."""
     top = levels - 1
-    if risky(text):
+    if risky(text, hinglish=False) or risky(without_negations(text)):
         return float(top)
     if MILD.search(text):
         return float(max(1, top // 2))

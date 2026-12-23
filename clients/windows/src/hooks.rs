@@ -57,6 +57,17 @@ pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
     [esc(t), esc(t + 0.01)]
 }
 
+/// Input that stops a typed line in drive mode: a key or button press or a
+/// scroll by the user, not the agent's own tagged input. Releases and plain
+/// pointer moves do not count.
+pub fn counts_as_user_input(e: &UserEvent) -> bool {
+    e.tag != freefall_client_core::safety::EVENT_TAG
+        && matches!(
+            e.kind,
+            UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll
+        )
+}
+
 /// KBDLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo.
 pub fn keyboard(wparam: u32, vk: u32, extra: usize, t: f64) -> Option<UserEvent> {
     let kind = match wparam {
@@ -137,5 +148,21 @@ mod tests {
         assert_eq!(mouse(WM_MOUSEHWHEEL, 0, 0.0).unwrap().kind, UserEventKind::Scroll);
         assert!(mouse(0x0999, 0, 0.0).is_none());
         assert!(keyboard(0x0999, VK_ESCAPE, 0, 0.0).is_none());
+    }
+
+    #[test]
+    fn only_the_users_presses_and_scrolls_stop_a_typed_line() {
+        let user = |e: Option<UserEvent>| counts_as_user_input(&e.unwrap());
+        assert!(user(keyboard(WM_KEYDOWN, VK_ESCAPE, 0, 0.0)));
+        assert!(user(keyboard(WM_SYSKEYDOWN, 0x12, 0, 0.0)));
+        assert!(user(mouse(WM_RBUTTONDOWN, 0, 0.0)));
+        assert!(user(mouse(WM_MOUSEWHEEL, 0, 0.0)));
+        // The agent's own typing is tagged and never stops itself.
+        assert!(!user(keyboard(WM_KEYDOWN, 0x41, EXTRA_INFO, 0.0)));
+        assert!(!user(mouse(WM_LBUTTONDOWN, EXTRA_INFO, 0.0)));
+        // Releases and a bumped mouse do not count.
+        assert!(!user(keyboard(WM_KEYUP, 0x10, 0, 0.0)));
+        assert!(!user(mouse(WM_LBUTTONUP, 0, 0.0)));
+        assert!(!user(mouse(WM_MOUSEMOVE, 0, 0.0)));
     }
 }

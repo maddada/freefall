@@ -167,15 +167,18 @@ def test_a_backslash_continuation_across_any_line_break_is_one_command(monkeypat
         "'a/freefall' run ",  # after 1,333 x U+2028: 2.4 s when the command start was a regex search
         "freefall run ",
         "'freefall' run ",
-        " freefall run x ",
+        "\u2028osk run x ",
     ],
 )
 def test_the_rule_stays_fast_at_the_type_cap(unit):
-    lead = " " * 1333 if unit.startswith("'a/") else ""
+    lead = "\u2028" * 1333 if unit.startswith("'a/") else ""
     text = (lead + unit * MAX_TYPE_CHARS)[:MAX_TYPE_CHARS]
     best = 1.0
-    for _ in range(3):
+    for _ in range(5):
         t0 = time.perf_counter()
         starts_freefall_agent(text)
         best = min(best, time.perf_counter() - t0)
-    assert best < 0.015, (unit, best)  # about 2 ms here
+    # About 2-3 ms on a quiet machine, up to about 20 ms on a loaded shared
+    # one. A real regression is a backtracking blowup that takes seconds, so
+    # 50 ms catches it without failing on a busy runner.
+    assert best < 0.05, (unit, best)

@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo, black_out};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
@@ -46,6 +46,7 @@ struct Atoms {
     wm_pid: u32,
     wm_state: u32,
     wm_state_hidden: u32,
+    active_window: u32,
 }
 
 /// One X connection with what every backend needs from it.
@@ -69,6 +70,7 @@ impl X11 {
             wm_pid: atom(b"_NET_WM_PID")?,
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+            active_window: atom(b"_NET_ACTIVE_WINDOW")?,
         };
         Ok(X11 {
             conn,
@@ -277,6 +279,16 @@ impl X11 {
         Ok((p.root_x, p.root_y))
     }
 
+    /// The process that owns the active window (`_NET_ACTIVE_WINDOW`).
+    pub fn active_pid(&self) -> Option<u32> {
+        let window = *self
+            .prop32(self.root, self.atoms.active_window, AtomEnum::WINDOW, 1)
+            .first()?;
+        self.prop32(window, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
+            .first()
+            .copied()
+    }
+
     /// Candidates for `--private`: every process that owns a window, by
     /// /proc name, executable and WM_CLASS.
     pub fn candidates(&self, probe: &dyn ProcessProbe) -> Vec<Candidate> {
@@ -286,26 +298,62 @@ impl X11 {
             let Some(start_time) = probe.start_time(pid) else {
                 continue;
             };
-            let mut names = crate::proc::names(pid);
-            let class = self
-                .conn
-                .get_property(false, w.id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.value)
-                .unwrap_or_default();
-            names.extend(
-                class
-                    .split(|b| *b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned()),
-            );
             out.push(Candidate {
                 binding: TargetBinding { pid, start_time },
-                names,
+                names: self.app_names(&w),
             });
         }
         out
+    }
+
+    /// The names a window's app goes by: /proc name, executable, WM_CLASS.
+    fn app_names(&self, w: &X11Window) -> Vec<String> {
+        let mut names = w.pid.map(crate::proc::names).unwrap_or_default();
+        let class = self
+            .conn
+            .get_property(false, w.id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)
+            .unwrap_or_default();
+        names.extend(
+            class
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned()),
+        );
+        names
+    }
+
+    /// WM_NAME, the title most toolkits also set (any type, read as text).
+    fn title(&self, id: Window) -> String {
+        self.conn
+            .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// The visible parts of password manager windows
+    /// (windows::password_manager_rects). A window above covers one only
+    /// when the window manager manages it (not a popup or an overlay) and
+    /// its depth is not 32 bits (a 32-bit window may be translucent).
+    pub fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        let managed: HashSet<Window> = self
+            .prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096)
+            .into_iter()
+            .collect();
+        let covers = |w: &X11Window| {
+            let depth = self
+                .conn
+                .get_geometry(w.frame)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|g| g.depth);
+            (managed.is_empty() || managed.contains(&w.id)) && depth.is_some_and(|d| d < 32)
+        };
+        windows::password_manager_rects(&self.list(), &|w| self.app_names(w), &|id| self.title(id), &covers)
     }
 }
 
@@ -570,9 +618,16 @@ impl Capture for X11Capture {
         windows::private_infos(&owned, self.target, |frame| tracked && paint.painted(frame))
     }
 
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        self.x.password_manager_windows()
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let (canvas, owner) = self.grab_canvas(display, plan)?;
-        let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
+        let (mut canvas, owner) = self.grab_canvas(display, plan)?;
+        // Password manager windows, before scaling and JPEG.
+        let hide = plan.hidden_after_grab(|| self.x.password_manager_windows());
+        black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+        let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,

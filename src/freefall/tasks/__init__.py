@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from ..typed_text import scrub as scrub_typed
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -40,7 +43,13 @@ class Task:
 
 
 class TaskStore:
-    def __init__(self, path: str | Path = ":memory:", session: str = ""):
+    """`next_id`: where new task ids come from. The brain's Hub passes one
+    counter to every app session, so a task id is never reused while the
+    brain runs: an MCP client still polling an id from before a reconnect
+    gets "unknown task", never a newer task with the same number (public
+    #1039). Without it, ids count from 1 in this store (SQLite AUTOINCREMENT)."""
+
+    def __init__(self, path: str | Path = ":memory:", session: str = "", next_id: Callable[[], int] | None = None):
         in_memory = str(path) == ":memory:"
         if not in_memory:
             # Private like the brain's control socket, which shares this folder.
@@ -48,6 +57,9 @@ class TaskStore:
         self.db = sqlite3.connect(str(path))
         self.db.executescript(SCHEMA)
         self.session = session
+        self.next_id = next_id
+        self.on_disk = not in_memory
+        self._raw_notes: dict[int, str] = {}  # note id -> the note as written (on disk: stored scrubbed)
         if in_memory:
             # Sessions publish notes for every task. The rowid already orders each task's notes by id.
             self.db.execute("CREATE INDEX notes_by_task ON notes(task_id)")
@@ -60,14 +72,22 @@ class TaskStore:
 
     def add(self, title: str, activate: bool = False) -> Task:
         now = time.time()
+        # The id first: if asking for it fails, nothing has changed yet, and the
+        # active task stays active (public #1178 review: a failed id used to
+        # leave the active task queued in an open transaction the next write
+        # committed).
+        new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
         status = "queued"
-        if activate or self.active() is None:
-            self._deactivate()
-            status = "active"
-        cur = self.db.execute(
-            "INSERT INTO tasks (title, status, created, updated) VALUES (?,?,?,?)", (title, status, now, now)
-        )
-        self.db.commit()
+        with self.db:  # one transaction: both changes, or neither
+            if activate or self.active() is None:
+                self._deactivate()
+                status = "active"
+            cur = self.db.execute(
+                "INSERT INTO tasks (id, title, status, created, updated) VALUES (?,?,?,?,?)",
+                (new_id, title, status, now, now),
+            )
+        # Titles are the user's requests, stored as asked: a task is re-run
+        # from its title, so it is never scrubbed.
         self.log("task_add", title, cur.lastrowid)
         return Task(cur.lastrowid, title, status)
 
@@ -124,16 +144,28 @@ class TaskStore:
         self.note_for(task_id, text)
 
     def note_for(self, task_id: int | None, text: str) -> None:
-        """Save to the chosen task. An unassigned note stays unassigned."""
-        self.db.execute("INSERT INTO notes (task_id, text, created) VALUES (?,?,?)", (task_id, text, time.time()))
+        """Save to the chosen task. An unassigned note stays unassigned.
+
+        A store on disk (tasks.sqlite) writes the note with typed values as
+        their length (typed_text.scrub) and keeps the note as written in
+        memory, so this process's planner still reads it whole. A store in
+        memory keeps it as written."""
+        stored = scrub_typed(text) if self.on_disk else text
+        cur = self.db.execute(
+            "INSERT INTO notes (task_id, text, created) VALUES (?,?,?)", (task_id, stored, time.time())
+        )
+        if stored != text:
+            self._raw_notes[cur.lastrowid] = text
         self.db.commit()
 
     def notes(self, task_id: int | None = None, limit: int = 10) -> list[str]:
         if task_id is None:
-            rows = self.db.execute("SELECT text FROM notes ORDER BY id DESC LIMIT ?", (limit,))
+            rows = self.db.execute("SELECT id, text FROM notes ORDER BY id DESC LIMIT ?", (limit,))
         else:
-            rows = self.db.execute("SELECT text FROM notes WHERE task_id=? ORDER BY id DESC LIMIT ?", (task_id, limit))
-        return [r[0] for r in rows][::-1]
+            rows = self.db.execute(
+                "SELECT id, text FROM notes WHERE task_id=? ORDER BY id DESC LIMIT ?", (task_id, limit)
+            )
+        return [self._raw_notes.get(r[0], r[1]) for r in rows][::-1]
 
     def log(self, kind: str, text: str, task_id: int | None = None) -> None:
         self.db.execute(

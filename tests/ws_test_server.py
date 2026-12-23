@@ -47,3 +47,20 @@ async def ws_connection(handler, path, uri="ws://localhost/v1/session"):
     async with ws_endpoint(handler, path) as connect_to:
         async with connect_to(uri) as ws:
             yield ws
+
+
+# The owner token the app hands to the brain it starts (public #958): test
+# clients that stand for the app present it, so they may set Drive consent,
+# turn confirmations off and pick the Live provider.
+APP_OWNER_TOKEN = "test-owner-token-" + "0" * 32
+
+
+def owner_fields(token=APP_OWNER_TOKEN, nonce=None):
+    """What the app puts in session.create to prove the owner token (never
+    the token itself): a fresh nonce and its HMAC."""
+    import secrets
+
+    from freefall.server import OWNER_APP_ROLE, owner_proof
+
+    nonce = nonce or secrets.token_hex(32)
+    return {"owner_nonce": nonce, "owner_proof": owner_proof(token, OWNER_APP_ROLE, nonce)}

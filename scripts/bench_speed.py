@@ -180,6 +180,8 @@ class BenchFixture:
         d.rectangle(BUTTON, fill=(60, 120, 255))
         d.text((BUTTON[0] + 40, BUTTON[1] + 16), "Search", fill=(255, 255, 255))
         d.text((40, 220), self.result, fill=(0, 0, 0))
+        if self.scrolled:  # the page moved: the brain checks a scroll on the next frame
+            d.text((40, 260), f"Scrolled {self.scrolled}", fill=(0, 0, 0))
         if self.busy:  # a live banner (a video, a ticker): pixels change, the accessibility table does not
             d.rectangle(BANNER, fill=(30, 30, 40))
             d.rectangle((0, BANNER[1], (self.tick * 53) % W, BANNER[1] + 12), fill=(255, 170, 0))
@@ -737,6 +739,42 @@ def machine() -> str:
     return f"{chip or platform.processor() or platform.machine()}, {platform.system()} {platform.release()}, Python {platform.python_version()}"
 
 
+def run_label(args: dict) -> dict:
+    """What a result file is, said in the file itself: a simulator run with
+    stand-ins, never a model run. Every file this script writes starts with
+    these fields, so a number copied out of it keeps its meaning."""
+    label = {"kind": "simulator", "not_a_real_model_run": True}
+    if args.get("replay"):
+        return {
+            **label,
+            "model": "none",
+            "stub_delay_ms": None,
+            "measures": "the energy endpoint on fixture audio only: no brain, no model",
+        }
+    codex = args.get("planner") == "codex-stub"
+    return {
+        **label,
+        "model": "stub",
+        "planner": "codex-stub" if codex else "fake:scripted",
+        # The stand-in model's fixed time to first token. The Codex stand-in answers at once.
+        "stub_delay_ms": 0.0 if codex else float(args["ttft_ms"]),
+        "stub_decider_ms": float(args["decide_ms"]),
+        "stub_stt_ms": float(args["stt_ms"]),
+        "measures": "Freefall's own overhead with stand-in speech to text, model and safety decider at the "
+        "stated delays, not the speed of any model",
+    }
+
+
+def result_file(saved: dict, results: dict) -> dict:
+    return {
+        **run_label(saved),
+        "args": saved,
+        "machine": machine(),
+        "date": time.strftime("%Y-%m-%d"),
+        "results": results,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--runs", type=int, default=30)
@@ -784,11 +822,7 @@ def main() -> int:
     if args.replay:
         results = replay(args)
         out = Path(args.scratch) / f"endpoint-result-{args.label}.json"
-        out.write_text(
-            json.dumps(
-                {"args": saved, "machine": machine(), "date": time.strftime("%Y-%m-%d"), "results": results}, indent=1
-            )
-        )
+        out.write_text(json.dumps(result_file(saved, results), indent=1))
         print(
             f"\n{args.label}: end-of-speech replay, {args.runs} runs per audio, seed {args.seed}\n"
             f"machine: {machine()}\ndate: {time.strftime('%Y-%m-%d')}\nms from the last voiced 20 ms of the speech"
@@ -809,12 +843,9 @@ def main() -> int:
         "ms from the end of speech"
     )
     out = Path(args.scratch) / f"speed-result-{args.label}.json"
-    out.write_text(
-        json.dumps(
-            {"args": saved, "machine": machine(), "date": time.strftime("%Y-%m-%d"), "results": results}, indent=1
-        )
-    )
-    print("\n" + summary)
+    out.write_text(json.dumps(result_file(saved, results), indent=1))
+    print("\nSimulator run with a stub model: Freefall's own overhead, not model speed.")
+    print(summary)
     print(table(results))
     return 0
 

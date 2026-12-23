@@ -21,10 +21,11 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_ValuePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
@@ -42,6 +43,11 @@ const _: () = {
     assert!(UIA_AutomationIdPropertyId.0 == property::AUTOMATION_ID);
     assert!(UIA_HelpTextPropertyId.0 == property::HELP_TEXT);
     assert!(UIA_IsPasswordPropertyId.0 == property::IS_PASSWORD);
+    assert!(UIA_ClassNamePropertyId.0 == property::CLASS_NAME);
+    assert!(UIA_WindowIsModalPropertyId.0 == property::WINDOW_IS_MODAL);
+    assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
+    assert!(UIA_HasKeyboardFocusPropertyId.0 == property::HAS_KEYBOARD_FOCUS);
+    assert!(UIA_NativeWindowHandlePropertyId.0 == property::NATIVE_WINDOW_HANDLE);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session.
@@ -50,6 +56,16 @@ const MAX_DEPTH: usize = 40;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
+}
+
+/// A cached boolean property; false when it is not cached, not supported or
+/// not a boolean.
+unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
+    // SAFETY: a cached read on an element from this thread's UIA client.
+    unsafe { e.GetCachedPropertyValue(UIA_PROPERTY_ID(id)) }
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false)
 }
 
 pub struct WinAx {
@@ -71,6 +87,10 @@ impl WinAx {
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
+            }
+            for id in property::DIALOG {
+                // An older system refuses IsDialog: the others still tell a dialog.
+                let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
             }
             cache.SetTreeScope(TreeScope_Subtree).map_err(err("tree scope"))?;
             cache
@@ -101,7 +121,12 @@ impl WinAx {
                 help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
+                has_keyboard_focus: e.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false),
+                native_window: e.CachedNativeWindowHandle().map(|h| h.0 as isize).unwrap_or(0),
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
+                class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
+                is_dialog: cached_bool(e, property::IS_DIALOG),
+                is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
                 // Screen rect for now; mapped to frame pixels by `tree`.
                 rect: [
                     r.left as i64,
@@ -174,6 +199,16 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 }
 
 impl Accessibility for WinAx {
+    fn focus_is_password(&mut self) -> Option<bool> {
+        // SAFETY: reads one property of the focused element on this thread's
+        // UIA client. A focused element whose answer fails counts as a
+        // password field; no focused element at all is no answer.
+        unsafe {
+            let focused = self.uia.GetFocusedElement().ok()?;
+            Some(focused.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true))
+        }
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
@@ -181,8 +216,15 @@ impl Accessibility for WinAx {
             return Err("uia: the target app exited".into());
         }
         // Only the target's own top-level windows: no other process is read.
+        // File Explorer's desktop and taskbars are left out (winlist::ax_windows).
         let windows = probe::windows();
-        for (hwnd, _) in winlist::paint_order(&windows, target).into_iter().rev() {
+        let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
+            .into_iter()
+            .rev()
+            .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
+            .collect();
+        let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+        for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
@@ -197,6 +239,13 @@ impl Accessibility for WinAx {
             let mut e = self.read(&root, false, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
+        }
+        // Keys in Background go to the target's focus window even while
+        // another app is in front (UIA then reports no keyboard focus).
+        if let Ok(h) = super::input::focus_window(target) {
+            for e in &mut self.last {
+                uia::mark_focus_window(e, h.0 as isize);
+            }
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())

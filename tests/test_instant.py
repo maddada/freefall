@@ -20,7 +20,7 @@ from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
 from freefall.server.session import HEADER
 from brain_host import as_brain_host
-from ws_test_server import socket_dir, ws_connection
+from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
 
 # ------------------------------------------------------------------ grammar
@@ -236,10 +236,10 @@ def test_pointer_maps_through_region_or_display():
 
 
 # ------------------------------------------------------------- session wire
-def frame(seq=17):
+def frame(seq=17, color="white", ts=0.5):
     buf = BytesIO()
-    Image.new("RGB", (128, 96), "white").save(buf, "JPEG")
-    return HEADER.pack(1, 0.5, seq) + buf.getvalue()
+    Image.new("RGB", (128, 96), color).save(buf, "JPEG")
+    return HEADER.pack(1, ts, seq) + buf.getvalue()
 
 
 async def send(ws, kind, **data):
@@ -314,7 +314,7 @@ async def client(mode="dry-run", **cfg):
     # A real provider and decider spec with no key set: instant commands must
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
-    hub = Hub(config)
+    hub = Hub(config, owner_token=APP_OWNER_TOKEN)  # the app that started the brain
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(
@@ -323,6 +323,7 @@ async def client(mode="dry-run", **cfg):
                 mode=mode,
                 modes=["dry-run", "background", "drive"],
                 drive_consent=True,
+                **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
             )
             await until(ws, "computer.label.updated", label="Listening")
@@ -331,6 +332,15 @@ async def client(mode="dry-run", **cfg):
             s = next(iter(hub.sessions))
             await s.ring.wait_first()
             yield ws, s
+
+
+async def page_moved(ws, s, color):
+    """The client's next frame after an action: `color` differs from the last
+    frame's when the screen moved, and is the same picture when it did not."""
+    await asyncio.sleep(0.05)
+    seq = s.ring.seq + 1
+    await ws.send(frame(seq, color=color, ts=1.0 + seq))
+    await send(ws, "media.frame.meta", seq=seq, display=7)
 
 
 async def ack(ws, c, ok=True, error=None):
@@ -420,6 +430,59 @@ def test_instant_runs_through_gate_and_mode(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_scroll_down_is_done_only_when_the_screen_moves(monkeypatch, mode):
+    """Public benchmark: "scroll down" was reported done while the page stayed
+    still. The client accepting the scroll is not enough: the next frames must
+    show a change, else the task stops and says nothing moved."""
+    NoNetwork(monkeypatch)
+
+    async def scroll(ws, s, then_frame):
+        await send(ws, "input.text.append", text="scroll down")
+        c = (await until(ws, "computer.commands"))["cmds"][0]
+        assert c["line"] == "scroll 64 48 0 360"
+        await ack(ws, c)
+        if then_frame is not None:
+            await page_moved(ws, s, then_frame)
+
+    async def run():
+        async with client(mode) as (ws, s):
+            s.cfg.app_response_timeout_s = 0.3
+            # The page moved: a changed frame after the scroll.
+            await scroll(ws, s, "gray")
+            await until(ws, "task.updated", title="scroll down", state="done")
+            await asyncio.wait_for(s.job, 2)
+            # The page stayed still: the next frame is the same picture.
+            await scroll(ws, s, "gray")
+            err = await until(ws, "error", code="instant")
+            assert "nothing on screen moved" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert s.stopped
+            # No new frame at all: it cannot say it scrolled either.
+            s.stopped.clear()
+            await scroll(ws, s, None)
+            err = await until(ws, "error", code="instant")
+            assert "no new screen frame" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert s.stopped
+
+    asyncio.run(run())
+
+
+def test_dry_run_scroll_does_not_wait_for_the_screen(monkeypatch):
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("dry-run") as (ws, s):
+            await send(ws, "input.text.append", text="scroll down")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", title="scroll down", state="done")
+            await asyncio.wait_for(s.job, 1)
+            assert not s.stopped
+
+    asyncio.run(run())
+
+
 def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
     NoNetwork(monkeypatch)
 
@@ -429,13 +492,16 @@ def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "scroll 20 20 0 240" and c["mode"] == "drive"
             await ack(ws, c)
+            await page_moved(ws, s, "gray")
             await asyncio.wait_for(s.job, 1)
             # No pointer with this request (typed): the frame centre.
             await send(ws, "input.text.append", text="a little more")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "scroll 64 48 0 120"
             await ack(ws, c)
+            await page_moved(ws, s, "silver")
             await asyncio.wait_for(s.job, 1)
+            assert not s.stopped
             # A typed "click" has no pointer: nothing is clicked.
             await send(ws, "input.text.append", text="click")
             assert "pointer" in (await until(ws, "error", code="instant"))["message"]
@@ -508,3 +574,38 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
 
     asyncio.run(run())
     assert built == ["openai:gpt-6-luna", "openai:gpt-6-luna"]
+
+
+@pytest.mark.parametrize(
+    "request_text, expected_line, refusal, expected_err",
+    [
+        ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", "no app or folder"),
+        ("open example.com", 'open "https://example.com"', "open_not_found", "no app or folder"),
+        # Public #923 with the lead's rule: an app name with a spoken full
+        # stop stays an app, and a host keeps its https link.
+        ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
+        ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
+        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+    ],
+)
+def test_open_refusals_stay_instant_and_never_call_planner(
+    monkeypatch, request_text, expected_line, refusal, expected_err
+):
+    as_brain_host(monkeypatch, "macos")
+    net = NoNetwork(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def run():
+        async with client("background", decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text=request_text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == expected_line
+            await ack(ws, c, ok=False, error=refusal)
+            err = await until(ws, "error", code="instant")
+            assert expected_err in err["message"]
+            await until(ws, "computer.label.updated", label="Listening")
+            await asyncio.wait_for(s.job, 3)
+            assert s.stopped
+
+    asyncio.run(run())
+    assert net.calls == []

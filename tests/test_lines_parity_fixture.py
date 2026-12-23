@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -160,3 +161,133 @@ def test_code_point_sweeps_are_unchanged(monkeypatch):
             p = c.parse_line(s["template"].replace("{}", chr(cp)), width=1280, height=800, elements=t)
             got = json.dumps(_normalize(out(p, SAMPLE), chr(cp)), ensure_ascii=False, sort_keys=True)
             assert got == s["outs"][idx], (s["template"], hex(cp))
+
+
+# ------------------------------------------------------------------ phase 2b: elements, events, budget
+
+
+def _table_out(t) -> dict:
+    return {
+        "table": t.table,
+        "seq": t.frame_seq,
+        "w": t.width,
+        "h": t.height,
+        "trunc": t.truncated,
+        "els": [[n, el] for n, el in t.elements.items()],
+        "lines": t.lines(),
+        "grid": t.lines("norm1000"),
+        "few": t.lines("pixels", 3),
+        "state": t.state_text(),
+        "state2": t.state_text(2),
+    }
+
+
+def _jsonable(v):
+    return json.loads(json.dumps(v, ensure_ascii=False))
+
+
+def test_element_tables_and_stores_are_the_same():
+    from freefall.elements import ElementStore, parse_table
+
+    act = fixture()["act"]
+    assert len(act["ax"]) >= 30
+    for case in act["ax"]:
+        try:
+            got = _table_out(parse_table(case["in"]["d"]))
+        except ValueError as e:
+            got = {"error": str(e)}
+        assert _jsonable(got) == case["out"], case["in"]
+    for case in act["stores"]:
+        s, got = ElementStore(), []
+        for op in case["in"]["ops"]:
+            r = None
+            if op[0] == "receive":
+                try:
+                    s.receive(op[1])
+                except ValueError as e:
+                    r = str(e)
+            elif op[0] == "put":
+                f = op[1]
+                s.put(ElementTable(f["table"], f["seq"], f["w"], f["h"], {n: el for n, el in f["els"]}, f["trunc"]))
+            elif op[0] == "clear":
+                s.clear()
+            else:
+                t = s.for_frame(op[1], op[2])
+                r = None if t is None else t.table
+            t = s.latest
+            got.append([r, [None if t is None else [t.table, t.frame_seq, t.width, t.height, len(t)], s.received]])
+        assert _jsonable(got) == case["out"], case["in"]
+
+
+def test_event_plans_and_mappings_are_the_same(monkeypatch):
+    from freefall.act import events
+    from freefall.act.mapping import Mapping
+
+    # The fixture holds a Mac brain's plans, as the Rust parser makes them. On
+    # Windows the events are the same, but describe() names the virtual-key
+    # code the Windows backend sends (cmd is 0x5b there, 0x37 on a Mac), and
+    # key names read as on Windows; so read both as on a Mac, on any runner.
+    host(monkeypatch, False)
+    monkeypatch.setattr(events, "sys", types.SimpleNamespace(platform="darwin"))
+    act = fixture()["act"]
+    assert len(act["plans"]) >= 40
+    fields = ("kind", "x", "y", "button", "click_state", "keycode", "key", "flags", "text", "dx", "dy", "ms")
+    for case in act["plans"]:
+        i = case["in"]
+        held = events.HeldState(list(i["held"][0]), i["held"][1])
+        m = None if i["m"] is None else Mapping(*i["m"])
+        try:
+            if i["verb"] == "<release_all>":
+                evs = events.release_all(held)
+            else:
+                evs = events.plan_events(c.Command(i["verb"], dict(i["args"]), raw=""), m, held)
+            got = {"events": [[getattr(e, f) for f in fields] for e in evs], "desc": [e.describe() for e in evs]}
+        except ValueError as e:
+            got = {"error": "ValueError", "message": str(e)}
+        except (KeyError, TypeError, AttributeError):
+            got = {"error": "invalid"}
+        got["held"] = [held.keys, held.button, held.flags, held.describe()]
+        assert _jsonable(got) == case["out"], i
+    for case in act["maps"]:
+        i = case["in"]
+        r = getattr(Mapping(*i["m"]), i["op"])(*i["a"])
+        assert (None if r is None else list(r)) == case["out"], i
+
+
+def test_draw_budgets_are_the_same():
+    act = fixture()["act"]
+    for case in act["budgets"]:
+        b = draw.DrawBudget(**case["in"]["init"])
+        results = []
+        for op in case["in"]["ops"]:
+            if op[0] == "check":
+                results.append(b.check(c.Command(op[1], dict(op[2]), raw=""), op[3]))
+                continue
+            if op[0] == "release":
+                b.release(c.Command(op[1], dict(op[2]), raw=""))
+            elif op[0] == "dismissed":
+                b.dismissed(op[1])
+            else:
+                getattr(b, op[0])()
+            results.append(None)
+        state = [b.turn_count, b.turn_answers, sorted(b.kept), b.kept_anonymous, b.times]
+        assert {"results": results, "state": state} == case["out"], case["in"]
+
+
+def test_text_cleaning_roles_and_key_codes_are_the_same():
+    from freefall.commands import element_role
+    from freefall.elements import _clean_text
+
+    f = fixture()
+    act = f["act"]
+    cps = [cp for a, b in f["domain"] for cp in range(a, b + 1)]
+    roles = {cp: r for cp, r in act["roles"]}
+    for i, cp in enumerate(cps):
+        # Only the code points this Python reads as the fixture's did.
+        if unicodedata.category(chr(cp)) != f["categories"][2 * i : 2 * i + 2]:
+            continue
+        ch = chr(cp)
+        r = _clean_text("a" + ch + "b")
+        assert {"a" + ch + "b": "0", "a b": "1", "ab": "2"}.get(r, "3") == act["clean"][i], hex(cp)
+        assert element_role({"role": "AX" + ch + "Z"}) == roles.get(cp, ch + "z"), hex(cp)
+    assert act["keys"] == {"codes": keys.KEY_CODES, "flags": keys.MODIFIER_FLAGS}

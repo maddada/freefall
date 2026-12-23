@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
-use super::probe;
+use super::{monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
@@ -33,6 +33,8 @@ use crate::winlist;
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    /// The layout the keys in `held` went down with (public #1561).
+    held_layout: keys::HeldLayout<HKL>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -48,7 +50,7 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
 /// that is null (the app is in the background, so Windows reports no
 /// focus), the caret's window, then the thread's active window, then the
 /// topmost window. Each candidate must belong to the target.
-fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()
@@ -82,8 +84,8 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
 }
 
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
-    let msgs = background::messages(&keys::paced(events))?;
-    let stops = super::monitor::stop_count();
+    let msgs = background::messages(&keys::pace_typing(events).0)?;
+    let stops = monitor::stop_count();
     let mut focus: Option<HWND> = None;
     for m in msgs {
         match m {
@@ -142,7 +144,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 std::thread::sleep(Duration::from_millis(ms));
                 // Background typing leaves the user's keys alone, so only a
                 // stop (Esc, the app's stop button) cuts it short.
-                if super::monitor::stop_count() != stops {
+                if monitor::stop_count() != stops {
                     return Err("stopped: Esc or Stop was pressed".into());
                 }
             }
@@ -250,34 +252,33 @@ impl WinInput {
                 owned_by(front, target),
             )?;
         }
-        let (screen, layout) = screen_and_layout();
-        // Between two characters (and two batches) the user's own input, a
-        // stop, or another window coming to the front stops the rest, as the
-        // session's takeover does between commands.
-        let (input, stops) = (super::monitor::user_input_count(), super::monitor::stop_count());
+        let (screen, front_layout) = screen_and_layout();
+        let layout = self.held_layout.for_batch(front_layout);
+        // Checked again before each typed character after the first (#939
+        // review): Esc, a takeover, a held modifier or another window in
+        // front stops the line within one pause.
+        let user_input = monitor::user_input_count;
+        // SAFETY: GetAsyncKeyState only reads key state.
+        let modifiers =
+            |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
-        let front = unsafe { GetForegroundWindow() };
-        keys::drive_checked(
-            &keys::paced(events),
+        let front = || unsafe { GetForegroundWindow() }.0 as isize;
+        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let driven = keys::drive(
+            events,
             screen,
             &layout_fn(layout),
             &mut self.held,
             &mut send,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
-            &mut || {
-                if super::monitor::stop_count() != stops {
-                    return Err("stopped: Esc or Stop was pressed".into());
-                }
-                if super::monitor::user_input_count() != input {
-                    return Err("takeover: you used the keyboard or mouse, so Freefall paused".into());
-                }
-                // SAFETY: a plain read.
-                if unsafe { GetForegroundWindow() } != front {
-                    return Err("off_target_window: the window in front changed, so Freefall paused".into());
-                }
-                Ok(())
+            &mut |ms, held| {
+                std::thread::sleep(Duration::from_millis(ms));
+                watch.check(held)
             },
-        )?;
+        );
+        self.held_layout.after_batch(&self.held, layout);
+        driven?;
         Ok("hid-events")
     }
 }
@@ -321,7 +322,8 @@ impl WinInput {
             return Ok(Vec::new());
         }
         let names = self.held.names();
-        let (screen, layout) = screen_and_layout();
+        let (screen, front_layout) = screen_and_layout();
+        let layout = self.held_layout.for_release(front_layout);
         let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();

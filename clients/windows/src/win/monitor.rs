@@ -28,30 +28,39 @@ fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// Counts the user's own input (not the agent's tagged input) and the stops
-/// (Esc, the app's stop button), so input that runs one character at a time
-/// can see between two characters that the user took over or stopped it.
+/// Key or button presses and scrolls by the user (not the agent's own
+/// tagged input), counted on the hook thread. Drive mode reads it between
+/// typed characters to stop a long line at once (`keys::TypingWatch`); the
+/// events still go to the session, which decides Esc twice or a takeover.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
+/// The stops (Esc, the app's stop button): Background typing leaves the
+/// user's own keys alone and ends only on these.
 static STOPS: AtomicU64 = AtomicU64::new(0);
 
-/// How many user events the hooks have seen so far.
+/// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
+/// no longer be seen, so typing stops).
 pub fn user_input_count() -> u64 {
+    if LOST.load(Ordering::SeqCst) {
+        return u64::MAX;
+    }
     USER_INPUT.load(Ordering::SeqCst)
 }
 
-/// How many stops (Esc presses, the app's stop) there have been so far.
+/// How many stops there have been so far.
 pub fn stop_count() -> u64 {
     STOPS.load(Ordering::SeqCst)
 }
 
-/// The app's stop button (`control`).
+/// The app's stop button (`control`): counted as the user's input too, so a
+/// long line being typed stops within one character in every mode.
 pub fn note_stop() {
+    USER_INPUT.fetch_add(1, Ordering::SeqCst);
     STOPS.fetch_add(1, Ordering::SeqCst);
 }
 
 fn forward(e: Option<UserEvent>) {
-    if let Some(e) = e
-        && e.tag != freefall_client_core::safety::EVENT_TAG
+    if let Some(e) = &e
+        && hooks::counts_as_user_input(e)
     {
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
         if e.kind == (UserEventKind::KeyDown { escape: true }) {

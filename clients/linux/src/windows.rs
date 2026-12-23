@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo};
+use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo, is_password_manager, visible_vaults};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct X11Window {
@@ -44,6 +44,31 @@ pub fn owned(windows: &[X11Window], probe: &dyn ProcessProbe) -> Vec<Owned> {
             })
         })
         .collect()
+}
+
+/// The visible parts of mapped, not minimized password manager windows
+/// (privacy::is_password_manager), by the names their app goes by (`names`:
+/// /proc name, executable, WM_CLASS) and the window title. `windows` is in
+/// stacking order, bottom to top; a window above covers a vault only when
+/// `covers` says it is opaque (privacy::visible_vaults). Frames black the
+/// parts out, in full screen and in Private mode.
+pub fn password_manager_rects(
+    windows: &[X11Window],
+    names: &dyn Fn(&X11Window) -> Vec<String>,
+    title: &dyn Fn(u32) -> String,
+    covers: &dyn Fn(&X11Window) -> bool,
+) -> Vec<[f64; 4]> {
+    let shown = |w: &X11Window| w.viewable && !w.hidden && w.rect[2] > 0 && w.rect[3] > 0;
+    let front_to_back: Vec<&X11Window> = windows.iter().rev().collect();
+    visible_vaults(
+        &front_to_back,
+        |w| {
+            let title = title(w.id);
+            shown(w) && names(w).iter().any(|n| is_password_manager(n, &title))
+        },
+        |w| shown(w) && covers(w),
+        |w| w.rect.map(|v| v as f64),
+    )
 }
 
 pub fn infos(owned: &[Owned]) -> Vec<WindowInfo> {
@@ -239,6 +264,84 @@ impl PaintTracker {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn password_manager_windows_are_listed_by_app_name_and_title() {
+        // Bottom to top: FixtureApp windows run under password managers'
+        // names, the KDE wallet daemon by its title, a FixtureApp titled like
+        // Seahorse (not one), a minimized KeePassXC, and a Bitwarden window on
+        // top of the 1Password one.
+        let w = |id: u32, pid: u32, rect: [i32; 4], hidden: bool| X11Window {
+            id,
+            frame: id,
+            pid: Some(pid),
+            rect,
+            offset: [0, 0],
+            viewable: true,
+            hidden,
+        };
+        let list = vec![
+            w(1, 10, [0, 0, 400, 300], false),
+            w(2, 11, [500, 0, 400, 300], false),
+            w(3, 12, [0, 400, 300, 200], false),
+            w(4, 13, [0, 0, 50, 50], true),
+            w(5, 14, [10, 10, 60, 60], false),
+        ];
+        let names = |x: &X11Window| -> Vec<String> {
+            match x.pid {
+                Some(10) => vec!["1password".into(), "/opt/1Password/1password".into()],
+                Some(12) => vec!["kwalletd6".into()],
+                Some(13) => vec!["keepassxc".into()],
+                Some(14) => vec!["FixtureApp".into(), "Bitwarden".into()],
+                _ => vec!["FixtureApp".into()],
+            }
+        };
+        let title = |id: u32| match id {
+            2 => "Passwords and Keys".into(),
+            3 => "KDE Wallet".into(),
+            _ => "FixtureApp".into(),
+        };
+        assert_eq!(
+            password_manager_rects(&list, &names, &title, &|_| true),
+            vec![
+                [10.0, 10.0, 60.0, 60.0],
+                [0.0, 400.0, 300.0, 200.0],
+                // 1Password around the Bitwarden window above it.
+                [0.0, 0.0, 400.0, 10.0],
+                [0.0, 70.0, 400.0, 230.0],
+                [0.0, 10.0, 10.0, 60.0],
+                [70.0, 10.0, 330.0, 60.0],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vault_under_another_window_is_hidden_only_where_it_shows() {
+        let w = |id: u32, pid: u32, rect: [i32; 4]| X11Window {
+            id,
+            frame: id,
+            pid: Some(pid),
+            rect,
+            offset: [0, 0],
+            viewable: true,
+            hidden: false,
+        };
+        // Bottom to top: a 1Password window, the FixtureApp target over its
+        // right part, a translucent (32-bit) terminal over its left corner.
+        let list = vec![
+            w(1, 10, [0, 0, 400, 300]),
+            w(2, 11, [200, 0, 600, 400]),
+            w(3, 12, [0, 0, 100, 100]),
+        ];
+        let names =
+            |x: &X11Window| -> Vec<String> { vec![if x.pid == Some(10) { "1password" } else { "FixtureApp" }.into()] };
+        let title = |_| String::new();
+        let opaque = |x: &X11Window| x.id != 3;
+        assert_eq!(
+            password_manager_rects(&list, &names, &title, &opaque),
+            vec![[0.0, 0.0, 200.0, 300.0]]
+        );
+    }
 
     #[test]
     fn a_window_counts_only_after_damage_covers_it_and_again_after_map_or_resize() {

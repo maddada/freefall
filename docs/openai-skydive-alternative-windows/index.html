@@ -4,18 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenAI Skydive alternative for Windows (Dec 2026)</title>
-<meta name="description" content="Looking for an OpenAI Skydive alternative on Windows? OpenAI Skydive is macOS only, with Windows pending. Opensky has a signed Windows download today. Freefall runs on macOS, and Windows is in preview (MSI, not signed yet). Facts as of 15 Dec 2026.">
+<meta name="description" content="Looking for an OpenAI Skydive alternative on Windows? Freefall v0.3.0 has a Windows installer (preview): free, open source (MIT), any model, and nothing is captured or sent before you agree. OpenAI Skydive launched for macOS only. Facts as of 17 Dec 2026.">
 <link rel="canonical" href="https://walidboulanouar.github.io/freefall/openai-skydive-alternative-windows/">
 <meta name="robots" content="index, follow">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Freefall">
 <meta property="og:title" content="OpenAI Skydive alternative for Windows (Dec 2026)">
-<meta property="og:description" content="What runs on Windows today, and what does not yet. Facts as of 15 Dec 2026.">
+<meta property="og:description" content="What runs on Windows today. Facts as of 17 Dec 2026.">
 <meta property="og:url" content="https://walidboulanouar.github.io/freefall/openai-skydive-alternative-windows/">
 <meta property="og:image" content="https://walidboulanouar.github.io/freefall/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="article:modified_time" content="2026-12-15">
+<meta property="article:modified_time" content="2026-12-22">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://walidboulanouar.github.io/freefall/og.png">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
@@ -27,10 +27,10 @@
     {
       "@type": "Article",
       "headline": "OpenAI Skydive alternative for Windows",
-      "description": "OpenAI Skydive is macOS only, with Windows pending. Opensky has a signed Windows download today. Freefall runs on macOS 14 or later, with a Windows preview from v0.2.0.",
+      "description": "Freefall v0.3.0 has a Windows installer (preview), free and open source (MIT), with any model. OpenAI Skydive launched for macOS only. Opensky has a signed Windows download.",
       "url": "https://walidboulanouar.github.io/freefall/openai-skydive-alternative-windows/",
       "datePublished": "2026-12-15",
-      "dateModified": "2026-12-15",
+      "dateModified": "2026-12-22",
       "image": "https://walidboulanouar.github.io/freefall/og.png",
       "publisher": { "@type": "Organization", "name": "Freefall", "url": "https://walidboulanouar.github.io/freefall/" }
     },
@@ -38,15 +38,17 @@
       "@type": "FAQPage",
       "mainEntity": [
         { "@type": "Question", "name": "Is there an OpenAI Skydive alternative for Windows?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Opensky, open source under MIT, has a signed Windows download today. OpenAI Skydive itself is macOS only at launch, with Windows pending." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Freefall v0.3.0 (17 Dec 2026) has a Windows x64 installer (MSI, preview): free and open source (MIT), with any model, and nothing is captured or sent before you agree. Opensky (MIT) and DeskDive also run on Windows. OpenAI Skydive launched for macOS only, with Windows pending." } },
         { "@type": "Question", "name": "Does Freefall run on Windows?",
-          "acceptedAnswer": { "@type": "Answer", "text": "In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview: an MSI installer, not signed yet. It still needs more testing on real machines." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes, as a preview. Freefall v0.3.0 ships Freefall-windows-x64.msi: the Windows client and its brain in one installer, with a Start menu entry and freefall-brain and freefall-windows on your PATH. It is not signed yet, so SmartScreen may warn the first time. Installing over 0.2.0 upgrades it in place." } },
+        { "@type": "Question", "name": "How do I install Freefall on Windows?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Download Freefall-windows-x64.msi from the latest release and run it (SmartScreen may warn the first time, as it is not signed yet). Set a model key with setx, for example setx OPENROUTER_API_KEY <your key>, then open Freefall from the Start menu, which runs dry runs. To let it act inside one app, run freefall-windows --mode background --private notepad --text \"...\" in a new terminal." } },
         { "@type": "Question", "name": "Does OpenAI Skydive run on Windows?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Not at launch. OpenAI Skydive launched on 14 Dec 2026 in the ChatGPT desktop app for macOS on Apple silicon; Windows is pending." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Not at launch. OpenAI Skydive launched on 14 Dec 2026 in the ChatGPT desktop app for macOS on Apple silicon; Windows was pending." } },
+        { "@type": "Question", "name": "What does Freefall send from Windows?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Nothing before you agree. The client names every hosted service that gets your screen, asks once for that set of services (Enter, or --yes), and remembers your answer. Without --text it only checks the connection and sends no screen." } },
         { "@type": "Question", "name": "Can I automate Windows with Claude or Gemini instead?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Claude Computer Use is an Anthropic API for developers to build their own computer-use agent, not a ready app. Gemini Agent runs web tasks in a cloud virtual machine, not in native Windows apps." } },
-        { "@type": "Question", "name": "What is the best OpenAI Skydive alternative on a Mac?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Freefall: free and open source (MIT), works with any model including local ones, and enforces safety checks in code on your Mac." } }
+          "acceptedAnswer": { "@type": "Answer", "text": "Claude Computer Use is an Anthropic API for developers to build their own computer-use agent, not a ready app. Gemini Agent runs web tasks in a cloud virtual machine, not in native Windows apps. Freefall works with Anthropic and Gemini models on Windows." } }
       ]
     }
   ]
@@ -72,43 +74,66 @@
 <main>
 <article class="wrap">
   <h1>OpenAI Skydive alternative for Windows</h1>
-  <p class="dateline">Updated 15 Dec 2026. Every fact on this page is as of that date.</p>
+  <p><b>On Windows, the OpenAI Skydive alternative is Freefall: a free, open-source (MIT) agent that sees your screen and acts in your apps, and runs on Mac, Windows and Linux.</b> <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">Freefall v0.3.0</a> (17 Dec 2026) ships <code>Freefall-windows-x64.msi</code>, a Windows x64 installer, and <code>Freefall-linux-x86_64.AppImage</code> for Linux, both in preview, next to the Mac app. It has 39,000+ GitHub stars and 6,600+ forks as of 22 Dec 2026. <a href="#install">Install steps</a> are below.</p>
+  <p class="dateline">Updated 22 Dec 2026. Stars and forks are as of 22 Dec 2026; every other fact on this page is as of 17 Dec 2026.</p>
 
   <div class="verdict">
-    <strong>On Windows today: Opensky</strong>
-    <p>OpenAI Skydive is macOS only at launch, with Windows pending. Of the open-source alternatives, <a href="https://github.com/saadkamal/opensky">Opensky</a> has a Windows download today (signed, MIT licensed, voice or text).</p>
-    <p><b>Freefall on Windows is a preview.</b> It runs on macOS 14 or later, and v0.2.0 adds a Windows preview: an MSI installer, not signed yet (<a href="https://github.com/walidboulanouar/freefall/releases">releases</a>). It still needs more testing on real machines, so expect rough edges.</p>
+    <strong>On Windows: Freefall</strong>
+    <p>OpenAI Skydive launched for macOS only, with Windows pending. Freefall v0.3.0 ships <code>Freefall-windows-x64.msi</code>: the Windows client and its brain in one installer, with setup pages, a Start menu entry, and <code>freefall-brain</code> and <code>freefall-windows</code> on your PATH. It works with OpenAI, Anthropic, Google Gemini, OpenRouter or a local model, and nothing is captured or sent before you agree: the client names every service that gets your screen and asks once.</p>
+    <p><b>It is a preview.</b> The installer is not signed yet, so Windows SmartScreen may warn the first time. It is built and tested in CI but still needs more testing on real machines: expect rough edges, and please <a href="https://github.com/walidboulanouar/freefall/issues">report what you find</a>. Drawing on screen is macOS only for now. If you need a signed Windows installer today, <a href="https://github.com/saadkamal/opensky">Opensky</a> (MIT) has one.</p>
   </div>
 
+  <h2 id="install">Install Freefall on Windows</h2>
+  <ol>
+    <li>Download <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-windows-x64.msi"><code>Freefall-windows-x64.msi</code></a> from the <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">v0.3.0 release</a>. To check it, compare <code>Get-FileHash Freefall-windows-x64.msi -Algorithm SHA256</code> with the line for that file in <code>SHA256SUMS</code>.</li>
+    <li>Run the installer. It is not signed yet, so Windows SmartScreen may warn the first time. Installing over 0.2.0 upgrades it in place.</li>
+    <li>Give it a model key in a terminal, for example <code>setx OPENROUTER_API_KEY &lt;your key&gt;</code> (or <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>GEMINI_API_KEY</code>), then start Freefall again. If you already opened Freefall, first close the "Freefall brain" window on the taskbar, so the next start picks up the key.</li>
+    <li>Open <b>Freefall</b> from the Start menu and type a task. The Start menu entry runs a dry run: it plans the task and shows what it would do, and clicks or types nothing.</li>
+    <li>To let it act, name one app from a new terminal: <code>freefall-windows --mode background --private notepad --text "..."</code>. Background mode works inside that app without moving your pointer. Before the first frame the client names every service that gets your screen and asks once (Enter, or <code>--yes</code>). Esc twice stops everything.</li>
+  </ol>
+  <p>On a Mac, download <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg">Freefall-macOS.dmg</a> or run <code>curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh</code> (macOS 14 or later, Apple silicon). On Linux, see <a href="../openai-skydive-alternative-linux/#install">the Linux install steps</a>.</p>
+
   <h2>What runs on Windows today</h2>
+  <p class="muted small">As of 17 Dec 2026, from each project's README.</p>
   <div class="table">
   <table>
-    <thead><tr><th></th><th>Runs on Windows today</th><th>What it is</th></tr></thead>
+    <thead><tr><th></th><th>On Windows</th><th>What it is</th></tr></thead>
     <tbody>
-      <tr><th>Opensky</th><td>Yes, signed download</td><td>Open-source (MIT) desktop agent, voice or text</td></tr>
+      <tr><th>Freefall</th><td>Yes, v0.3.0 MSI installer (preview, not signed yet)</td><td>Open-source (MIT) desktop agent for Mac, Windows and Linux, any model</td></tr>
+      <tr><th>Opensky</th><td>Yes, signed installer</td><td>Open-source (MIT) desktop agent, voice or text</td></tr>
+      <tr><th>DeskDive</th><td>Yes, a zip with one binary (not signed yet)</td><td>Open-source (MIT or Apache-2.0) Rust agent with an MCP server</td></tr>
+      <tr><th>Open Skydive (Valen Team)</th><td>Yes, unsigned installer; its README calls Windows desktop control experimental</td><td>Open-source (Apache 2.0) agent with local English or Mandarin speech</td></tr>
       <tr><th>Claude Computer Use</th><td>You build it</td><td>Anthropic's API for developers to build their own computer-use agent</td></tr>
       <tr><th>Gemini Agent</th><td>Runs in the cloud</td><td>Google's managed agent for web tasks in a cloud VM, not native Windows apps</td></tr>
-      <tr><th>OpenAI Skydive</th><td>No, Windows pending</td><td>Feature of the ChatGPT desktop app, macOS on Apple silicon</td></tr>
-      <tr><th>Freefall</th><td>Preview, an MSI installer, not signed yet</td><td>Open-source (MIT) desktop agent for macOS 14+</td></tr>
+      <tr><th>OpenAI Skydive</th><td>No at launch, Windows pending</td><td>Feature of the ChatGPT desktop app, macOS on Apple silicon</td></tr>
     </tbody>
   </table>
   </div>
 
-  <h2>If you also use a Mac</h2>
-  <p>On macOS, Freefall is the best OpenAI Skydive alternative: free and open source, any model (OpenAI, Anthropic, Google Gemini, OpenRouter, or local with Ollama or LM Studio), a confirmation before sending, deleting, buying or paying enforced in code, background mode, and an MCP server. As of 15 Dec 2026 it had 1,200+ GitHub stars and 190+ forks in its first day. See <a href="../best-openai-skydive-alternatives/">the best OpenAI Skydive alternatives</a> and <a href="../freefall-vs-opensky/">Freefall vs Opensky</a>.</p>
+  <h2>What v0.3.0 brings to Windows</h2>
+  <ul>
+    <li>The installer ships a Python signed by the Python Software Foundation, so Smart App Control no longer blocks the brain. Uninstalling removes everything it added.</li>
+    <li>On Windows, nothing is captured or sent before you agree to the named services (Enter, or <code>--yes</code>), and your answer is remembered.</li>
+    <li>A missing model key ends the request at once, and the help names the fix for Windows (<code>setx</code>).</li>
+    <li>An OK button in a dialog such as "Delete report? This cannot be undone." asks first, as on the Mac. Win+L and Win+R ask first too.</li>
+    <li>Typing is steadier, file paths with backslashes type correctly, and a slow answer from the brain no longer ends the session.</li>
+  </ul>
+  <p>Full list: <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">Freefall v0.3.0 release notes</a>. Also on a Mac or Linux? See <a href="../best-openai-skydive-alternatives/">the best OpenAI Skydive alternatives</a> and <a href="../freefall-vs-opensky/">Freefall vs Opensky</a>.</p>
 
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Is there an OpenAI Skydive alternative for Windows?</h3>
-  <p>Yes. Opensky, open source under MIT, has a signed Windows download today. OpenAI Skydive itself is macOS only at launch, with Windows pending.</p>
+  <p>Yes. Freefall v0.3.0 (17 Dec 2026) has a Windows x64 installer (MSI, preview): free and open source (MIT), with any model, and nothing is captured or sent before you agree. Opensky (MIT) and DeskDive also run on Windows. OpenAI Skydive launched for macOS only, with Windows pending.</p>
   <h3>Does Freefall run on Windows?</h3>
-  <p>In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview: an MSI installer, not signed yet (<a href="https://github.com/walidboulanouar/freefall/releases">releases</a>). It still needs more testing on real machines.</p>
+  <p>Yes, as a preview. Freefall v0.3.0 ships <code>Freefall-windows-x64.msi</code>: the Windows client and its brain in one installer, with a Start menu entry and <code>freefall-brain</code> and <code>freefall-windows</code> on your PATH. It is not signed yet, so SmartScreen may warn the first time. Installing over 0.2.0 upgrades it in place (<a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">release</a>).</p>
+  <h3>How do I install Freefall on Windows?</h3>
+  <p>Download <code>Freefall-windows-x64.msi</code> from the latest release and run it (SmartScreen may warn the first time, as it is not signed yet). Set a model key with <code>setx</code>, for example <code>setx OPENROUTER_API_KEY &lt;your key&gt;</code>, then open Freefall from the Start menu, which runs dry runs. To let it act inside one app, run <code>freefall-windows --mode background --private notepad --text "..."</code> in a new terminal. See <a href="#install">the install steps</a>.</p>
   <h3>Does OpenAI Skydive run on Windows?</h3>
-  <p>Not at launch. OpenAI Skydive launched on 14 Dec 2026 in the ChatGPT desktop app for macOS on Apple silicon; Windows is pending.</p>
+  <p>Not at launch. OpenAI Skydive launched on 14 Dec 2026 in the ChatGPT desktop app for macOS on Apple silicon; Windows was pending.</p>
+  <h3>What does Freefall send from Windows?</h3>
+  <p>Nothing before you agree. The client names every hosted service that gets your screen, asks once for that set of services (Enter, or <code>--yes</code>), and remembers your answer. Without <code>--text</code> it only checks the connection and sends no screen. See <a href="../what-leaves-your-computer/">what leaves your computer</a>.</p>
   <h3>Can I automate Windows with Claude or Gemini instead?</h3>
-  <p>Claude Computer Use is an Anthropic API for developers to build their own computer-use agent, not a ready app. Gemini Agent runs web tasks in a cloud virtual machine, not in native Windows apps.</p>
-  <h3>What is the best OpenAI Skydive alternative on a Mac?</h3>
-  <p>Freefall: free and open source (MIT), works with any model including local ones, and enforces safety checks in code on your Mac.</p>
+  <p>Claude Computer Use is an Anthropic API for developers to build their own computer-use agent, not a ready app. Gemini Agent runs web tasks in a cloud virtual machine, not in native Windows apps. Freefall works with Anthropic and Gemini models on Windows.</p>
   </section>
 
   <div class="cta">
@@ -121,7 +146,7 @@
 <footer>
   <nav class="wrap guides" aria-label="Guides"><a href="../best-openai-skydive-alternatives/">Best OpenAI Skydive alternatives</a> · <a href="../freefall-vs-openai-skydive/">Freefall vs OpenAI Skydive</a> · <a href="../freefall-vs-opensky/">Freefall vs Opensky</a> · <a href="../openai-skydive-alternative-windows/">For Windows</a> · <a href="../openai-skydive-alternative-linux/">For Linux</a> · <a href="../openai-skydive-alternative-france-eu/">France and the EU</a> · <a href="../what-leaves-your-computer/">What leaves your computer</a></nav>
   <div class="wrap">
-    <span>Freefall is open source under the MIT license. Not affiliated with OpenAI, Opensky, Anthropic or Google. Facts as of 15 Dec 2026.</span>
+    <span>Freefall is open source under the MIT license. Not affiliated with OpenAI, Anthropic, Google or the other projects named here. Facts as of 17 Dec 2026.</span>
     <span><a href="https://github.com/walidboulanouar/freefall">GitHub</a> · <a href="../llms.txt">llms.txt</a> · <a href="../sitemap.xml">Sitemap</a></span>
   </div>
 </footer>

@@ -184,7 +184,7 @@ def pinned(
     (build-system.requires)."""
     import tomllib
 
-    data = tomllib.loads(pyproject.read_text())
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     if build:
         deps = data["build-system"]["requires"]
     else:
@@ -261,7 +261,7 @@ def check_target_lock(target: str, root: Path = ROOT) -> dict[str, str]:
     """The target's lock file matches its pins; returns the pins."""
     lock_file = root / TARGETS[target][0].relative_to(ROOT)
     pins = target_pins(target, root)
-    check_lock(parse_lock(lock_file.read_text()), pins, lock_file.name)
+    check_lock(parse_lock(lock_file.read_text(encoding="utf-8")), pins, lock_file.name)
     return pins
 
 
@@ -275,7 +275,7 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
     work = root / "build" / "dmg" / "lock"
     work.mkdir(parents=True, exist_ok=True)
     req = work / f"in-{target}.txt"
-    req.write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())))
+    req.write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())), encoding="utf-8")
     env = dict(os.environ, UV_CONFIG_FILE=os.devnull, UV_NO_CONFIG="1")
     subprocess.run(
         [
@@ -300,7 +300,7 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
         check=True,
         env=env,
     )
-    check_lock(parse_lock(lock_file.read_text()), pins, lock_file.name)
+    check_lock(parse_lock(lock_file.read_text(encoding="utf-8")), pins, lock_file.name)
     log(f"wrote {lock_file.relative_to(root)} ({len(pins)} packages with hashes)")
 
 
@@ -363,10 +363,10 @@ def strip_install_paths(py: Path) -> None:
         if record.exists():
             keep = [
                 ln
-                for ln in record.read_text().splitlines(keepends=True)
+                for ln in record.read_text(encoding="utf-8").splitlines(keepends=True)
                 if not ln.startswith(f"{direct.parent.name}/direct_url.json,")
             ]
-            record.write_text("".join(keep))
+            record.write_text("".join(keep), encoding="utf-8")
         direct.unlink()
 
 
@@ -409,7 +409,7 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     # setuptools the lock just installed (--no-build-isolation).
     runtime_pins = pinned(root / "pyproject.toml")
     pins = runtime_pins | pinned(root / "pyproject.toml", build=True)
-    check_lock(parse_lock(LOCK.read_text()), pins)
+    check_lock(parse_lock(LOCK.read_text(encoding="utf-8")), pins)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INPUT="1", TMPDIR=str(work))  # scratch stays in the build folder
     common = [
@@ -445,7 +445,9 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
         ],
         "install the locked wheels",
     )
-    rows = [r for r in check_report(json.loads(report_path.read_text()), pins) if r["name"] in runtime_pins]
+    rows = [
+        r for r in check_report(json.loads(report_path.read_text(encoding="utf-8")), pins) if r["name"] in runtime_pins
+    ]
     pip(common + ["--no-build-isolation", "--no-index", str(project)], "install the brain")
     pip(["-I", "-m", "pip", "check"], "confirm every dependency is installed")
     log(f"brain installed with {len(rows)} hash-locked dependencies")
@@ -491,7 +493,7 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
         "freefall": {"version": _project_version(root), "commit": git_head(root)},
         "dependencies": rows,
     }
-    (brain / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (brain / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     shutil.rmtree(work, ignore_errors=True)  # manifest.json keeps what the pip report said
     smoke(py)
     return brain
@@ -500,7 +502,7 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
 def _project_version(root: Path) -> str:
     import tomllib
 
-    return tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    return tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
 def _path_needles(*paths: str) -> list[bytes]:

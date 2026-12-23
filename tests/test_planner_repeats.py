@@ -24,12 +24,15 @@ def test_a_failed_done_check_does_not_reset_repeated_clicks(limit):
 
 
 def test_a_failed_verifier_check_does_not_reset_repeated_actions():
-    """Typing is outside the no-change check: the verifier refuses the done."""
+    """Typing is outside the no-change check: the verifier refuses the first
+    done. The second turn types the same text again, so its done is refused
+    before the verifier (public #1313), and the repeat still counts."""
     brain, provider, backend, _ = _live('type "video"\ndone "opened"\n', max_turns=6)
     result = asyncio.run(brain.run("open the video"))
     assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
+    assert "Verifier thinks" in provider.calls[1]["messages"][1].content
     feedback = provider.calls[2]["messages"][1].content
-    assert "Verifier thinks" in feedback and "exactly the same actions" in feedback
+    assert "done after typing exactly the same text" in feedback and "exactly the same actions" in feedback
 
 
 def test_shorter_third_attempt_reports_only_the_skipped_prefix():
@@ -40,11 +43,37 @@ def test_shorter_third_attempt_reports_only_the_skipped_prefix():
     assert "third attempt" in result.error and "click 1 1" in result.error and "click 20 20" not in result.error
 
 
+def test_a_repeated_done_batch_is_stuck_even_when_the_screen_moves():
+    """Live (public #95): a skip-ad click under a playing video, and a chat
+    that keeps scrolling, move the screen every turn. Once the model said done
+    for these actions, the same batch again is a loop, not progress. A wizard
+    that clicks Next without claiming done is still progress (see
+    test_the_same_click_that_keeps_changing_the_screen_is_not_stuck)."""
+    brain, provider, backend, _ = _live('click 746 519\ndone "finished"\n', max_turns=6)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("skip the ad"))
+    assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
+    assert _clicks(backend) == 2 and "click 746 519" in result.error
+
+
 def test_retries_with_a_changed_screen_can_make_progress():
-    brain, _, backend, _ = _live('click 746 519\ndone "finished"\n', max_turns=4)
+    """Main's wizard case, kept beside the skip-ad one above (found in
+    review): one done the verifier refused does not make the next clicks a
+    loop. Next is clicked again without claiming done, and each click changes
+    the screen: that is progress, as on main."""
+    script = ['click 746 519\ndone "finished"\n'] + ["click 746 519\n"] * 4
+    brain, _, backend, _ = _live(script, max_turns=5)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
-    assert result.status == "unverified" and _clicks(backend) == 4
+    assert result.status != "stuck" and result.turns == 5 and _clicks(backend) == 5, result
+
+
+def test_a_refused_done_then_the_same_click_with_no_screen_change_is_stuck():
+    # Without a screen change the old rule still holds: stuck at 3, 2 clicks.
+    script = ['click 746 519\ndone "finished"\n'] + ["click 746 519\n"] * 4
+    brain, _, backend, _ = _live(script, max_turns=5)
+    result = asyncio.run(brain.run("finish the setup wizard"))
+    assert result.status == "stuck" and result.turns == 3 and _clicks(backend) == 2
 
 
 def test_a_failed_done_check_does_not_settle_twice():

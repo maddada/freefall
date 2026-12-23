@@ -12,12 +12,23 @@ import sys
 
 import pytest
 
+import loopback_pairs
+from hang_guard import pytest_configure, pytest_enter_pdb, pytest_runtest_protocol, pytest_unconfigure
+
+# A test that runs over 2 minutes (or its timeout_s mark) stops the run with
+# every thread's traceback (tests/hang_guard.py).
+__all__ = ["pytest_configure", "pytest_enter_pdb", "pytest_runtest_protocol", "pytest_unconfigure"]
+
+# Windows: asyncio's loopback TCP pairs close with a reset, so thousands of
+# event loops cannot use up the loopback ports (tests/loopback_pairs.py).
+if sys.platform == "win32":
+    loopback_pairs.install()
+
 ISSUE = "issue #63"
 
 POSIX_UID = "the ChatGPT plan provider calls os.getuid, so it cannot run on Windows"
 POSIX_MODES = "checks POSIX file modes (0700 folders, 0600 files); Windows uses ACLs"
 TMP_PATH = "hard-codes /tmp, which Windows does not have"
-LOOPBACK = "the no-network guard trips on the Windows event loop's loopback socket pair"
 
 WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     # tests/test_chatgpt_provider.py
@@ -45,7 +56,6 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     # tests/test_data_dir.py
     "tests/test_data_dir.py::test_brain_still_refuses_a_dir_others_could_write": POSIX_MODES,
     "tests/test_data_dir.py::test_brain_tightens_a_dir_others_could_only_read": POSIX_MODES,
-    "tests/test_data_dir.py::test_cli_then_brain_works_on_a_fresh_home": "Path.home() on Windows ignores the HOME the test sets",
     "tests/test_data_dir.py::test_task_store_creates_a_private_data_dir": POSIX_MODES,
     # tests/test_elements.py
     "tests/test_elements.py::test_denied_element_text_never_reaches_the_client": TMP_PATH,
@@ -54,15 +64,8 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_elements.py::test_planner_gets_the_table_and_acts_by_id": TMP_PATH,
     "tests/test_elements.py::test_stale_element_result_replans_on_a_newer_frame": TMP_PATH,
     "tests/test_elements.py::test_tables_only_from_a_target_app_client": TMP_PATH,
-    # tests/test_instant.py
-    "tests/test_instant.py::test_again_repeats_the_last_scroll_and_click_uses_the_pointer": LOOPBACK,
-    "tests/test_instant.py::test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network": LOOPBACK,
-    "tests/test_instant.py::test_instant_runs_through_gate_and_mode": LOOPBACK,
-    "tests/test_instant.py::test_spoken_click_lands_at_the_pointer_from_push_to_talk": LOOPBACK,
     # tests/test_safety_tasks_capture.py
     "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
-    # tests/test_windows_control.py
-    "tests/test_windows_control.py::test_windows_serve_and_bridge_end_to_end": "known gap: times out on the hosted Windows runner; needs a real Windows machine",
 }
 
 
@@ -86,6 +89,49 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 # which always matches. Gate and hold tests also run as a Mac brain on every
 # runner unless they name another host, and must name the gate's platform.
 GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_capture.py")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Push to talk falls back to a speech model downloaded on this computer:
+    tests never see the real models folder, or a developer's downloaded model
+    would answer where the test expects an error. Tests that need one set
+    FREEFALL_MODELS_DIR themselves."""
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path_factory.mktemp("speech-models")))
+
+
+@pytest.fixture(autouse=True)
+def _typed_values_per_test():
+    """Values a test typed are scrubbed from what the brain writes for the
+    rest of the process (typed_text.py): each test starts with none, so one
+    test's typed "Jev" does not change another's task titles."""
+    from freefall import typed_text
+
+    typed_text.forget_all()
+    yield
+    typed_text.forget_all()
+
+
+@pytest.fixture(autouse=True)
+def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """A live brain takes the acting lock (safety/acting.py): each test gets
+    its own, never the one in the real home folder."""
+    from freefall.safety import acting
+
+    path = tmp_path_factory.mktemp("acting") / acting.FILE_NAME
+    monkeypatch.setattr(acting, "lock_path", lambda: path)
+
+
+@pytest.fixture(autouse=True)
+def _no_installed_freefall_app(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """`freefall doctor` looks for Freefall.app and its readiness.json: each test
+    sees an empty home and no /Applications copy, never this computer's."""
+    from freefall import app_status
+
+    home = tmp_path_factory.mktemp("app-home")
+    monkeypatch.setattr(app_status, "APP_PLACES", (home / "Applications/Freefall.app",))
+    real_check = app_status.check
+    monkeypatch.setattr(app_status, "check", lambda home_=None, now=None: real_check(home_ or home, now))
 
 
 @pytest.fixture(autouse=True)
@@ -117,7 +163,11 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         # everywhere.
         if getattr(self, "_test_platformless", False) and not brain_host.pinned():
             mac = always_asks(keys, gate.CONFIRM_COMBOS, gate.SEND_COMBOS)
-            pc = always_asks(keys, gate.CONFIRM_COMBOS + gate.WINDOWS_CONFIRM_COMBOS, gate.WINDOWS_SEND_COMBOS)
+            pc = always_asks(
+                keys,
+                gate.CONFIRM_COMBOS + gate.WINDOWS_CONFIRM_COMBOS,
+                gate.WINDOWS_SEND_COMBOS + gate.WINDOWS_SYSTEM_COMBOS,
+            )
             if mac != pc:
                 problems.append(
                     f"a SafetyGate without a platform checks {'+'.join(sorted(keys))}, which asks on one OS "

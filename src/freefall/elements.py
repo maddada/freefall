@@ -24,6 +24,9 @@ from typing import Any
 
 from .commands import element_name, element_role, quote
 
+# Password field roles (macOS AXSecureTextField; "password" from the Windows
+# and Linux clients; AT-SPI's own name, password text).
+SECURE_ROLES = {"AXSecureTextField", "password text", "password"}
 MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this many
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
 MAX_TEXT = 200
@@ -47,6 +50,7 @@ ACTIONABLE = {
     "AXDisclosureTriangle",
     "AXTab",
     "AXTextField",
+    "AXSecureTextField",
     "AXTextArea",
     "AXSearchField",
     "AXComboBox",
@@ -159,18 +163,22 @@ def parse_table(data: dict) -> ElementTable:
         raise ValueError("invalid or oversized element list")
     w, h = frame
     out: dict[int, dict] = {}
+    seen: set[int] = set()
     for e in els:
         if not isinstance(e, dict):
             raise ValueError("invalid element")
         n, role = _int(e.get("n")), _clean_text(e.get("role"))
         box = [_int(e.get(k)) for k in ("x", "y", "w", "h")]
-        if n is None or n < 1 or role is None or None in box or n in out:
+        if n is None or n < 1 or role is None or None in box or n in seen:
             raise ValueError("invalid element")
+        seen.add(n)
         x, y, ew, eh = box
         if ew <= 0 or eh <= 0 or not (0 <= x + ew // 2 < w and 0 <= y + eh // 2 < h):
             continue  # not on the frame: the model cannot see it, so it does not get it
         el: dict[str, Any] = {"role": role[:64], "x": x, "y": y, "w": ew, "h": eh}
-        for k in TEXT_KEYS:
+        # A password field is listed by role and frame only, so the gate can
+        # name it; whatever text a client sent with it is dropped.
+        for k in () if role in SECURE_ROLES else TEXT_KEYS:
             v = _clean_text(e.get(k))
             if v:
                 el[k] = v

@@ -21,6 +21,14 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// Windows the fake reports as password managers (global points).
+    pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
+    /// Every plan `grab` was given, in order.
+    pub plans: Rc<RefCell<Vec<CapturePlan>>>,
+    /// Password manager windows that open while the next grab runs.
+    pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
+    /// What each grab blacked out (`CapturePlan::hidden_after_grab`).
+    pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
 }
 
 impl FakeCapture {
@@ -36,6 +44,10 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            password_managers: Rc::default(),
+            plans: Rc::default(),
+            opens_during_grab: Rc::default(),
+            hidden: Rc::default(),
         }
     }
 }
@@ -61,8 +73,16 @@ impl Capture for FakeCapture {
     fn windows(&self) -> Vec<WindowInfo> {
         self.windows.clone()
     }
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        self.password_managers.borrow().clone()
+    }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
+        self.plans.borrow_mut().push(plan.clone());
+        let opened: Vec<[f64; 4]> = self.opens_during_grab.borrow_mut().drain(..).collect();
+        self.password_managers.borrow_mut().extend(opened);
+        let hidden = plan.hidden_after_grab(|| self.password_manager_windows());
+        self.hidden.borrow_mut().push(hidden);
         // The fixture stands in for whatever the plan allows; Private-mode
         // frames report the owner the test set.
         let owner = if plan.keep.is_some() { self.owner } else { None };
@@ -80,11 +100,17 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    /// Every tree read fails with this error while it is set (a timeout, a
+    /// dead AT-SPI bus).
+    pub fail: Rc<RefCell<Option<String>>>,
 }
 
 impl Accessibility for FakeAccessibility {
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
+        if let Some(e) = self.fail.borrow().clone() {
+            return Err(e);
+        }
         Ok(self.tree.borrow().clone())
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -180,11 +206,16 @@ pub struct FakeHandles {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub ax_fail: Rc<RefCell<Option<String>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
+    pub plans: Rc<RefCell<Vec<CapturePlan>>>,
+    pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
+    pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -208,11 +239,16 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
+        ax_fail: ax.fail.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
+        password_managers: capture.password_managers.clone(),
+        plans: capture.plans.clone(),
+        opens_during_grab: capture.opens_during_grab.clone(),
+        hidden: capture.hidden.clone(),
     };
     (
         Backends {

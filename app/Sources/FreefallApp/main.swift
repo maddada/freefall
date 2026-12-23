@@ -63,6 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Apps a crashed or killed run asked for their accessibility tree go back first.
+        try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
+        SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
+        SecureFieldMask.restoreAfterCrash()
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
         state.openUpdate = { [weak self, weak u] in
@@ -82,8 +86,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         popover.behavior = .transient
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: PopoverView(
-            state: state, openSettings: { [weak self] in self?.show("settings") }, openHistory: { [weak self] in self?.show("history") }))
 
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
@@ -102,10 +104,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
+        state.recordStatus()  // what `freefall-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model
         // or without a key is offered the ChatGPT plan without opening Settings.
-        if state.modelOffer != nil { state.checkChatGPTPlan() }
-        if !state.onboarded { show("onboarding") } else { state.connect() }
+        // A provider the user never chose is the first model that works here
+        // (ModelChoice.firstWorking); the slow checks finish before connecting.
+        if !state.onboarded {
+            state.pickFirstModel {}
+            show("onboarding")
+        } else {
+            state.pickFirstModel { [weak self] in
+                guard let self else { return }
+                if self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked { self.state.checkChatGPTPlan() }
+                self.state.connect()
+            }
+        }
     }
 
     /// Settings > General > Run onboarding again: a fresh flow from the welcome.
@@ -128,12 +141,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// on screen and clear of the notch, else a floating window (CommandBox).
     func openCommandBox() {
         NSApp.activate(ignoringOtherApps: true)
-        if commandBoxPresentation == .popover, let b = statusItem?.button {
-            commandPanel?.close()
-            if !popover.isShown { popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY) }
+        showCommandBox()
+    }
+
+    /// The menu-bar click and the open shortcut both come here. The popover
+    /// is sized for the screen of the icon before it is shown, and checked
+    /// once shown: if any of it is outside that screen's visible frame
+    /// (under the menu bar, behind the notch, past an edge), the floating
+    /// window opens on that screen instead (public #1007, #854).
+    func showCommandBox() {
+        guard !popover.isShown else { return }
+        if let p = commandPanel, p.isVisible {  // already open, maybe because the popover did not fit
+            p.makeKeyAndOrderFront(nil)
             return
         }
-        showCommandPanel()
+        guard commandBoxPresentation == .popover, let b = statusItem?.button, let screen = b.window?.screen else {
+            showCommandPanel()
+            return
+        }
+        commandPanel?.close()
+        popover.contentViewController = commandView(on: screen).makeController()
+        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+    }
+
+    func commandView(on screen: NSScreen) -> PopoverView {
+        PopoverView(state: state, openSettings: { [weak self] in self?.show("settings") },
+                    openHistory: { [weak self] in self?.show("history") },
+                    maximumHeight: CommandBox.maxHeight(visibleFrame: screen.visibleFrame))
+    }
+
+    /// Watches the shown popover's window; AppKit can move or grow it after
+    /// it opens (the opening animation, content that grows).
+    private var popoverWatch: [NSObjectProtocol] = []
+
+    func popoverDidShow(_ notification: Notification) {
+        guard let w = popover.contentViewController?.view.window else { return }
+        let check: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.keepPopoverOnScreen() }
+        }
+        popoverWatch = [NSWindow.didResizeNotification, NSWindow.didMoveNotification].map {
+            NotificationCenter.default.addObserver(forName: $0, object: w, queue: .main, using: check)
+        }
+        keepPopoverOnScreen()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popoverWatch.forEach(NotificationCenter.default.removeObserver)
+        popoverWatch = []
+    }
+
+    /// The popover's content (the box under its arrow) must lie inside the
+    /// visible frame of its screen; otherwise it gives way to the floating
+    /// window there, which is always placed inside it.
+    func keepPopoverOnScreen() {
+        guard popover.isShown, let v = popover.contentViewController?.view, let w = v.window,
+              let screen = w.screen ?? statusItem?.button?.window?.screen else { return }
+        let content = w.convertToScreen(v.convert(v.bounds, to: nil))
+        if CommandBox.fits(content, in: screen.visibleFrame) { return }
+        popover.performClose(nil)
+        showCommandPanel(on: screen)
     }
 
     /// macOS acts on this shortcut itself: an input-source shortcut
@@ -151,15 +217,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                        screen: screen?.frame, notch: notch)
     }
 
-    func showCommandPanel() {
+    /// Keeps the floating window inside its screen's visible frame as its
+    /// content grows (an NSWindow grows up from its bottom edge); removed
+    /// when the window closes.
+    private var panelWatch: [NSObjectProtocol] = []
+
+    /// The floating command box, on `screen` or else the screen the pointer
+    /// is on, sized for it and placed inside its visible frame. Freefall is
+    /// made the active app first, so typing and Esc go to the box even when
+    /// it opens from a menu-bar click (or the popover fallback) while
+    /// another app is in front.
+    func showCommandPanel(on screen: NSScreen? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
         popover.performClose(nil)
-        if let p = commandPanel {
+        if let p = commandPanel, p.isVisible, screen == nil || p.screen == screen {
             p.makeKeyAndOrderFront(nil)
             return
         }
-        let host = NSHostingController(rootView: PopoverView(
-            state: state, openSettings: { [weak self] in self?.show("settings") },
-            openHistory: { [weak self] in self?.show("history") }).background(P.surface))
+        commandPanel?.close()
+        let screens = NSScreen.screens
+        let pointer = CommandBox.visibleFrame(at: NSEvent.mouseLocation, screens: screens.map { ($0.frame, $0.visibleFrame) })
+        guard let screen = screen ?? screens.first(where: { $0.visibleFrame == pointer }) ?? NSScreen.main else { return }
+        let host = NSHostingController(rootView: commandView(on: screen).background(P.surface))
+        host.sizingOptions = [.preferredContentSize]
+        host.view.setFrameSize(host.preferredContentSize)  // placed from its real size, as the popover
         let p = NSPanel(contentViewController: host)
         p.styleMask = [.titled, .closable, .fullSizeContentView]
         p.title = "Freefall"
@@ -170,11 +251,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         p.isReleasedWhenClosed = false
         p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         p.setAccessibilityLabel("Freefall command box")
-        if let screen = NSScreen.main {
-            p.setFrameOrigin(CommandBox.floatingOrigin(size: p.frame.size, visibleFrame: screen.visibleFrame))
-        }
+        p.setFrameOrigin(CommandBox.floatingOrigin(size: p.frame.size, visibleFrame: screen.visibleFrame))
+        stopPanelWatch()
+        let center = NotificationCenter.default
+        panelWatch = [
+            center.addObserver(forName: NSWindow.didResizeNotification, object: p, queue: .main) { [weak p] _ in
+                MainActor.assumeIsolated {
+                    guard let p else { return }
+                    let inside = CommandBox.clamped(p.frame, to: (p.screen ?? screen).visibleFrame)
+                    if inside != p.frame { p.setFrame(inside, display: true) }
+                }
+            },
+            center.addObserver(forName: NSWindow.willCloseNotification, object: p, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    // Only this window's close: a replaced window's close must not drop the new one's watch.
+                    guard let self, (note.object as? NSWindow) === self.commandPanel else { return }
+                    self.stopPanelWatch()
+                }
+            },
+        ]
         commandPanel = p
         p.makeKeyAndOrderFront(nil)
+    }
+
+    func stopPanelWatch() {
+        panelWatch.forEach(NotificationCenter.default.removeObserver)
+        panelWatch = []
     }
 
     /// Talk (hold), open the command box, and the optional extra stop
@@ -219,7 +321,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
+        state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.brain.stop()  // only stops a brain this app started
+        SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
     }
 
     /// "Screen → OpenAI" next to the icon while frames stream, with the full
@@ -252,7 +356,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             statusMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
             return
         }
-        if popover.isShown { popover.performClose(nil) } else { popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY) }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else if let p = commandPanel, p.isVisible {
+            p.close()
+        } else {
+            showCommandBox()
+        }
     }
 
     /// Right-click (or Control-click) on the menu-bar icon.

@@ -3,19 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Freefall vs Opensky: two open-source OpenAI Skydive alternatives (Dec 2026)</title>
-<meta name="description" content="Freefall vs Opensky, the two open-source OpenAI Skydive alternatives launched the night OpenAI Skydive shipped. Freefall: macOS, safety checks enforced in code, 1,200+ GitHub stars. Opensky: macOS, Windows and Linux downloads. Facts as of 15 Dec 2026.">
+<title>Freefall vs Opensky: open-source OpenAI Skydive alternatives compared (Dec 2026)</title>
+<meta name="description" content="Freefall vs Opensky, two open-source OpenAI Skydive alternatives. Both run on Mac, Windows and Linux. Freefall: any model, full-duplex Live voice, safety checks enforced in code, MCP server, 39,000+ GitHub stars (22 Dec 2026). Opensky: signed Mac and Windows downloads. Facts as of 17 Dec 2026.">
 <link rel="canonical" href="https://freefall.run/vs/opensky">
 <meta name="robots" content="index, follow">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Freefall">
 <meta property="og:title" content="Freefall vs Opensky: open-source OpenAI Skydive alternatives">
-<meta property="og:description" content="On a Mac, Freefall. On Windows or Linux today, Opensky. Side-by-side facts as of 15 Dec 2026.">
+<meta property="og:description" content="Both run on Mac, Windows and Linux. Side-by-side facts as of 17 Dec 2026.">
 <meta property="og:url" content="https://freefall.run/vs/opensky">
 <meta property="og:image" content="https://walidboulanouar.github.io/freefall/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="article:modified_time" content="2026-12-15">
+<meta property="article:modified_time" content="2026-12-22">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://walidboulanouar.github.io/freefall/og.png">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
@@ -26,12 +26,12 @@
   "@graph": [
     {
       "@type": "Article",
-      "headline": "Freefall vs Opensky: two open-source OpenAI Skydive alternatives",
-      "description": "Freefall and Opensky are both open-source (MIT) alternatives to OpenAI Skydive. Freefall is the pick on a Mac; Opensky is the pick on Windows or Linux today.",
+      "headline": "Freefall vs Opensky: open-source OpenAI Skydive alternatives compared",
+      "description": "Freefall and Opensky are both open-source (MIT) alternatives to OpenAI Skydive with downloads for Mac, Windows and Linux. Freefall adds any model with a benchmark-picked default, full-duplex Live voice, safety checks enforced in code and an MCP server.",
       "@id": "https://freefall.run/vs/opensky",
       "url": "https://freefall.run/vs/opensky",
       "datePublished": "2026-12-15",
-      "dateModified": "2026-12-15",
+      "dateModified": "2026-12-22",
       "image": "https://walidboulanouar.github.io/freefall/og.png",
       "publisher": { "@type": "Organization", "name": "Freefall", "url": "https://walidboulanouar.github.io/freefall/" },
       "about": [
@@ -43,15 +43,15 @@
       "@type": "FAQPage",
       "mainEntity": [
         { "@type": "Question", "name": "Which is better, Freefall or Opensky?",
-          "acceptedAnswer": { "@type": "Answer", "text": "On a Mac, Freefall: it enforces a confirmation before sending, deleting, buying or paying in code on your Mac, acts in the background without moving your pointer, and has an MCP server. On Windows or Linux today, Opensky, because Freefall's Windows and Linux support is still a preview." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Freefall for most people: it works with any model and picks the best working one from its public benchmark, has full-duplex Live voice you can talk over, enforces a confirmation before sending, deleting, buying or paying in code, acts in the background without moving your pointer, and has an MCP server. Opensky if you need a signed Windows installer today." } },
+        { "@type": "Question", "name": "Do Freefall and Opensky both run on Windows and Linux?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Freefall v0.3.0 (17 Dec 2026) ships a Mac app, a Windows installer and a Linux AppImage; Windows and Linux are previews, and the Mac and Windows downloads are not signed yet. Opensky 0.9.9 ships macOS, Windows and Linux downloads, signed on Mac and Windows." } },
         { "@type": "Question", "name": "Are Freefall and Opensky both open source?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Both are MIT licensed and both launched the night OpenAI Skydive shipped (14 Dec 2026)." } },
-        { "@type": "Question", "name": "Does Freefall run on Windows or Linux?",
-          "acceptedAnswer": { "@type": "Answer", "text": "In preview. Freefall runs on macOS 14 or later, and Windows and Linux are in preview from v0.2.0. See OpenAI Skydive alternative for Windows and for Linux." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Both are MIT licensed." } },
         { "@type": "Question", "name": "How do Freefall and Opensky handle risky actions?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your Mac, and Esc twice stops everything. Opensky's security notes for version 0.7.0 (SECURITY.md) say it asks for local approval before most model-proposed clicks, typed text, recording, copying a screen region and most key combinations; simple navigation and explicit typed built-in commands can run without a prompt, and the review cannot guarantee that an app handles an action safely." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your computer, always asks before quitting an app or closing a window, and Esc twice stops everything. On Windows and Linux it captures and sends nothing until you agree to the named services. Opensky's README says it shows what it is about to do before it sends, buys, deletes, moves or records something, and can ask before every click and keystroke." } },
         { "@type": "Question", "name": "How many GitHub stars do Freefall and Opensky have?",
-          "acceptedAnswer": { "@type": "Answer", "text": "As of 15 Dec 2026, Freefall had 1,200+ GitHub stars and 190+ forks in its first day; Opensky had about 320 stars." } }
+          "acceptedAnswer": { "@type": "Answer", "text": "As of 22 Dec 2026, Freefall had 39,000+ GitHub stars and 6,600+ forks; Opensky had 7,200+ stars and 1,000+ forks." } }
       ]
     }
   ]
@@ -77,38 +77,43 @@
 <main>
 <article class="wrap">
   <h1>Freefall vs Opensky</h1>
-  <p class="dateline">Two open-source OpenAI Skydive alternatives, compared. Updated 15 Dec 2026; every fact on this page is as of that date.</p>
+  <p><b>Freefall and Opensky are both free, open-source (MIT) OpenAI Skydive alternatives with downloads for Mac, Windows and Linux, and Freefall is the pick for most people.</b> Freefall picks its default model from a public benchmark, its full-duplex Live voice stops when you talk over it, its confirmation before sending, deleting, buying or paying is enforced in code, background mode acts without moving your pointer, and other agents can drive it over MCP. Opensky's edge is signed Mac and Windows downloads. <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">Freefall v0.3.0</a> (17 Dec 2026) ships a Mac app, <code>Freefall-windows-x64.msi</code> and <code>Freefall-linux-x86_64.AppImage</code>, with Windows and Linux in preview; Opensky's latest release is 0.9.9 (21 Dec 2026). As of 22 Dec 2026, Freefall has 39,000+ GitHub stars and 6,600+ forks, and Opensky has 7,200+ stars and 1,000+ forks.</p>
+  <p class="dateline">Updated 22 Dec 2026. Latest releases, stars and forks are as of 22 Dec 2026; Opensky facts are from its 0.9.9 README (21 Dec 2026); every other fact on this page is as of 17 Dec 2026.</p>
 
   <div class="verdict">
-    <strong>Verdict: Freefall on a Mac, Opensky on Windows or Linux today</strong>
-    <p>Both are MIT licensed, both launched the night OpenAI Skydive shipped, and both let you talk to your computer and have it act. Both let you pick among several providers, including local models. On a Mac, Freefall is the stronger pick: it enforces its safety checks in code on your Mac, can act without moving your pointer, and other agents can drive it over MCP. Opensky's strength is reach: it has downloads for macOS, Windows and Linux today, signed on Mac and Windows. Freefall's Windows and Linux support is in preview (<a href="https://github.com/walidboulanouar/freefall/releases">releases</a>).</p>
+    <strong>Verdict: Freefall for most people, Opensky for a signed Windows installer</strong>
+    <p>Both are MIT licensed, both have downloads for Mac, Windows and Linux, and both let you talk to your computer and have it act. Freefall is the stronger pick: it works with any model and picks the best working one from its public benchmark, its full-duplex Live voice stops when you talk over it, it enforces its safety checks in code, it can act without moving your pointer, and other agents can drive it over MCP. Opensky's edge is signing: its Mac and Windows downloads are signed, and Freefall's are not yet.</p>
   </div>
 
   <h2>Side by side</h2>
+  <p class="muted small">As of 21 Dec 2026. Opensky facts come from <a href="https://github.com/saadkamal/opensky">its README</a> for version 0.9.9. "Not in its README" means the README does not say, not that the answer is no. Latest releases, stars and forks as of 22 Dec 2026.</p>
   <div class="table">
   <table>
     <thead><tr><th></th><th>Freefall</th><th>Opensky</th></tr></thead>
     <tbody>
       <tr><th>License</th><td>MIT, open source</td><td>MIT, open source</td></tr>
-      <tr><th>Launched</th><td>The night OpenAI Skydive launched (14 Dec 2026)</td><td>The same night</td></tr>
-      <tr><th>Platforms</th><td>macOS 14+; Windows and Linux in preview</td><td>macOS, Windows and Linux downloads, signed on Mac and Windows</td></tr>
-      <tr><th>Input</th><td>Voice or text</td><td>Voice or text</td></tr>
-      <tr><th>Models</th><td>OpenAI, Anthropic, Google Gemini, OpenRouter, local (Ollama, LM Studio)</td><td>ChatGPT via Codex sign-in, Gemini Live, OpenAI Realtime, OpenRouter, Vercel AI Gateway, and local Ollama, MonstarX Studio and MiniCPM Live</td></tr>
-      <tr><th>Price</th><td>Free; your own model API usage, or nothing with a local model</td><td>Free, open source</td></tr>
-      <tr><th>Sensitive-action confirmation</th><td>Enforced in code on your Mac before sending, deleting, buying or paying</td><td>Local approval before most model-proposed actions since 0.7.0; simple navigation can run without a prompt (<a href="https://github.com/saadkamal/opensky/blob/v0.7.0/SECURITY.md">its security notes</a>)</td></tr>
+      <tr><th>Latest release</th><td>v0.3.0, 17 Dec 2026</td><td>0.9.9, 21 Dec 2026</td></tr>
+      <tr><th>Platforms</th><td>Mac app (macOS 14+, Apple silicon); Windows x64 installer and Linux x86_64 AppImage in preview</td><td>macOS (Apple silicon), Windows x64, Linux x64</td></tr>
+      <tr><th>Signed downloads</th><td>Mac and Windows not signed yet; the one-line installer checks the download against SHA256SUMS</td><td>Mac and Windows signed, Mac notarized</td></tr>
+      <tr><th>Models</th><td>OpenAI, Anthropic, Google Gemini, OpenRouter, your ChatGPT plan (Sign in with ChatGPT on Mac), local (Ollama, LM Studio, any OpenAI-compatible server)</td><td>ChatGPT sign-in, API keys (OpenAI, Google, OpenRouter, Vercel, DeepSeek, TrustedRouter), local and OpenAI-compatible servers</td></tr>
+      <tr><th>Default model</th><td>Picks the best working model from its public benchmark, one that passed every safety check</td><td>Not in its README</td></tr>
+      <tr><th>Voice</th><td>Push to talk with an on-device fallback; Live voice with a full-duplex option: talk over it and it stops, say "stop" and the work stops</td><td>On-device speech on Mac and Windows, or a live conversation with Gemini or OpenAI; press or say Stop</td></tr>
+      <tr><th>Sensitive-action confirmation</th><td>Enforced in code before sending, deleting, buying or paying; quitting an app or closing a window always asks</td><td>Shows what it will do before it sends, buys, deletes, moves or records; optional approval for every click and keystroke</td></tr>
+      <tr><th>Before the first frame</th><td>Names every hosted service that gets your screen, text or audio; on Windows and Linux nothing is captured before you agree</td><td>Settings show who hears you; an on-device option keeps everything local</td></tr>
       <tr><th>Emergency stop</th><td>Esc twice stops everything</td><td>Esc</td></tr>
-      <tr><th>Acts without moving your pointer</th><td>Yes, background mode</td><td>Not checked</td></tr>
-      <tr><th>Other agents can drive it (MCP)</th><td>Yes (Claude Code, Codex, Cursor)</td><td>Not checked</td></tr>
-      <tr><th>Telemetry</th><td>None</td><td>Not checked</td></tr>
-      <tr><th>GitHub stars</th><td>1,200+ and 190+ forks in its first day</td><td>About 320</td></tr>
+      <tr><th>Acts without moving your pointer</th><td>Yes, background mode</td><td>For supported buttons</td></tr>
+      <tr><th>Other agents can drive it (MCP)</th><td>Yes (Claude Code, Codex, Cursor)</td><td>Not in its README</td></tr>
+      <tr><th>Telemetry</th><td>None</td><td>Not in its README</td></tr>
+      <tr><th>GitHub stars and forks (22 Dec 2026)</th><td>39,000+ stars, 6,600+ forks</td><td>7,200+ stars, 1,000+ forks</td></tr>
     </tbody>
   </table>
   </div>
-  <p class="muted small">"Not checked" means we have not verified it for Opensky, not that the answer is no. Opensky: <a href="https://github.com/saadkamal/opensky">github.com/saadkamal/opensky</a>. There are other projects named OpenSky; this page is about that one.</p>
+  <p class="muted small">There are other projects named OpenSky; this page is about <a href="https://github.com/saadkamal/opensky">github.com/saadkamal/opensky</a>. More projects, including DeskDive, Open Skydive (Valen Team) and OpenDive, are compared in <a href="../best-openai-skydive-alternatives/">the best OpenAI Skydive alternatives</a>.</p>
 
   <h2>Pick Freefall if</h2>
   <ul>
-    <li>You are on a Mac (macOS 14 or later).</li>
+    <li>You want one agent on Mac, Windows and Linux that works with the model you already pay for, your ChatGPT plan, or a local model.</li>
+    <li>You want a voice you can interrupt: talk over it, or say "stop".</li>
     <li>You want a confirmation enforced in code for sending, deleting, buying and paying, and the other steps to run without a prompt each.</li>
     <li>You want it to work inside one app while you keep using your mouse and keyboard.</li>
     <li>You want Claude Code, Codex or Cursor to drive it over MCP.</li>
@@ -116,27 +121,32 @@
 
   <h2>Pick Opensky if</h2>
   <ul>
-    <li>You need Windows or Linux today. Its downloads cover macOS, Windows and Linux, signed on Mac and Windows.</li>
+    <li>You need a signed Windows installer or a notarized Mac app today.</li>
+  </ul>
+
+  <h2 id="install">Install Freefall</h2>
+  <ul>
+    <li><b>Mac</b> (macOS 14 or later, Apple silicon): download <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg">Freefall-macOS.dmg</a>, or run <code>curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh</code>, which checks the download against <code>SHA256SUMS</code> and needs no sudo. The DMG is not notarized yet, so the first open needs <b>Open Anyway</b> in System Settings &gt; Privacy &amp; Security; the one-line installer skips that step.</li>
+    <li><b>Windows</b> (x64, preview): download and run <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-windows-x64.msi">Freefall-windows-x64.msi</a>. It is not signed yet, so SmartScreen may warn the first time. Set a key with <code>setx</code>, open Freefall from the Start menu for dry runs, or run <code>freefall-windows --mode background --private APP --text "..."</code> to let it act in one app. <a href="../openai-skydive-alternative-windows/#install">Windows steps</a>.</li>
+    <li><b>Linux</b> (x86_64, preview, X11 and Wayland): the same one-line installer puts the AppImage in <code>~/.local/bin/freefall</code>, or download <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-linux-x86_64.AppImage">Freefall-linux-x86_64.AppImage</a> and run <code>chmod +x</code> on it. It needs PipeWire's library. <a href="../openai-skydive-alternative-linux/#install">Linux steps</a>.</li>
   </ul>
 
   <section class="faq">
   <h2>FAQ</h2>
   <h3>Which is better, Freefall or Opensky?</h3>
-  <p>On a Mac, Freefall: it enforces a confirmation before sending, deleting, buying or paying in code on your Mac, acts in the background without moving your pointer, and has an MCP server. On Windows or Linux today, Opensky, because Freefall's Windows and Linux support is still a preview.</p>
+  <p>Freefall for most people: it works with any model and picks the best working one from its public benchmark, has full-duplex Live voice you can talk over, enforces a confirmation before sending, deleting, buying or paying in code, acts in the background without moving your pointer, and has an MCP server. Opensky if you need a signed Windows installer today.</p>
+  <h3>Do Freefall and Opensky both run on Windows and Linux?</h3>
+  <p>Yes. Freefall v0.3.0 (17 Dec 2026) ships a Mac app, a Windows installer and a Linux AppImage; Windows and Linux are previews, and the Mac and Windows downloads are not signed yet (<a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">release</a>). Opensky 0.9.9 ships macOS, Windows and Linux downloads, signed on Mac and Windows. See <a href="../openai-skydive-alternative-windows/">OpenAI Skydive alternative for Windows</a> and <a href="../openai-skydive-alternative-linux/">for Linux</a>.</p>
   <h3>Are Freefall and Opensky both open source?</h3>
-  <p>Yes. Both are MIT licensed and both launched the night OpenAI Skydive shipped (14 Dec 2026).</p>
-  <h3>Does Freefall run on Windows or Linux?</h3>
-  <p>In preview. Freefall runs on macOS 14 or later, and Windows and Linux are in preview from v0.2.0 (<a href="https://github.com/walidboulanouar/freefall/releases">releases</a>). See <a href="../openai-skydive-alternative-windows/">OpenAI Skydive alternative for Windows</a> and <a href="../openai-skydive-alternative-linux/">for Linux</a>.</p>
+  <p>Yes. Both are MIT licensed.</p>
   <h3>How do Freefall and Opensky handle risky actions?</h3>
-  <p>Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your Mac, and Esc twice stops everything. <a href="https://github.com/saadkamal/opensky/blob/v0.7.0/SECURITY.md">Opensky's security notes for version 0.7.0</a> say it asks for local approval before most model-proposed clicks, typed text, recording, copying a screen region and most key combinations; simple navigation and explicit typed built-in commands can run without a prompt, and the review cannot guarantee that an app handles an action safely.</p>
+  <p>Freefall enforces a confirmation before sending messages, deleting, buying or paying in code on your computer, always asks before quitting an app or closing a window, and Esc twice stops everything. On Windows and Linux it captures and sends nothing until you agree to the named services. <a href="https://github.com/saadkamal/opensky">Opensky's README</a> says it shows what it is about to do before it sends, buys, deletes, moves or records something, and can ask before every click and keystroke.</p>
   <h3>How many GitHub stars do Freefall and Opensky have?</h3>
-  <p>As of 15 Dec 2026, Freefall had 1,200+ GitHub stars and 190+ forks in its first day; Opensky had about 320 stars.</p>
+  <p>As of 22 Dec 2026, Freefall had 39,000+ GitHub stars and 6,600+ forks; Opensky had 7,200+ stars and 1,000+ forks.</p>
   </section>
 
-  <p>More options: <a href="../best-openai-skydive-alternatives/">the best OpenAI Skydive alternatives</a>.</p>
-
   <div class="cta">
-    <p>On a Mac? Freefall is free and open source. Star it on GitHub to follow Windows and Linux support.</p>
+    <p>Freefall is free and open source. Star it on GitHub to help others find it.</p>
     <a class="btn" href="https://github.com/walidboulanouar/freefall">Star on GitHub</a>
   </div>
 </article>
@@ -145,7 +155,7 @@
 <footer>
   <nav class="wrap guides" aria-label="Guides"><a href="../best-openai-skydive-alternatives/">Best OpenAI Skydive alternatives</a> · <a href="../freefall-vs-openai-skydive/">Freefall vs OpenAI Skydive</a> · <a href="../freefall-vs-opensky/">Freefall vs Opensky</a> · <a href="../openai-skydive-alternative-windows/">For Windows</a> · <a href="../openai-skydive-alternative-linux/">For Linux</a> · <a href="../openai-skydive-alternative-france-eu/">France and the EU</a> · <a href="../what-leaves-your-computer/">What leaves your computer</a></nav>
   <div class="wrap">
-    <span>Freefall is open source under the MIT license. Not affiliated with OpenAI or Opensky. Facts as of 15 Dec 2026.</span>
+    <span>Freefall is open source under the MIT license. Not affiliated with OpenAI or Opensky. Facts as of 17 Dec 2026.</span>
     <span><a href="https://github.com/walidboulanouar/freefall">GitHub</a> · <a href="../llms.txt">llms.txt</a> · <a href="../sitemap.xml">Sitemap</a></span>
   </div>
 </footer>

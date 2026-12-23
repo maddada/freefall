@@ -33,6 +33,7 @@ import Testing
         ex.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
         ex.performOpen = { _, _ in nil }
         ex.runningPID = { _ in 42 }
+        ex.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         _ = ex.execute(.open(target: "FixtureApp"), mapping: nil)  // route plain type to the stub pid
         ex.axTypeSettleTimeout = 0
         return ex

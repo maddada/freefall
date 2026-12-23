@@ -3,10 +3,11 @@ what live mode would post."""
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 
 from ..commands import Command
-from .keys import KEY_CODES, MODIFIERS, flags_for
+from .keys import KEY_CODES, MODIFIERS, flags_for, normalize_key
 from .mapping import Mapping
 
 
@@ -33,13 +34,22 @@ class OSEvent:
             where = "cursor" if self.x is None or self.y is None else f"{self.x:.1f},{self.y:.1f}"
             return f"{self.kind}({where}){extra}{cs}{fl}"
         if self.kind in {"key_down", "key_up"}:
+            if sys.platform == "win32":
+                # The Windows backend sends the key name's virtual-key code and
+                # ignores the Quartz code and flags (public #290, #1260).
+                from .windows import VK_NAMES
+
+                vk = VK_NAMES.get(self.key or "")
+                code = f"0x{vk:02x}" if vk is not None else "none"
+                return f"{self.kind}({self.key}={code})"
             fl = f" flags=0x{self.flags:x}" if self.flags else ""
             return f"{self.kind}({self.key}=0x{self.keycode:02x}){fl}"
         if self.kind == "scroll":
             return f"scroll({self.x:.1f},{self.y:.1f} dx={self.dx} dy={self.dy})"
         if self.kind == "unicode":
-            t = self.text or ""
-            return f"unicode({t[:40]!r}{'...' if len(t) > 40 else ''})"
+            # Printed (posted:, released:): a chunk of typed text, so its length only.
+            n = len(self.text or "")
+            return f"unicode({n} char{'' if n == 1 else 's'})"
         if self.kind == "sleep":
             return f"sleep({self.ms}ms)"
         return self.kind
@@ -176,6 +186,21 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
     return []  # say, done, note, task, inspect: no OS input
 
 
+def sync_held(held: HeldState, names: list[str]) -> None:
+    """Seed `held` from what the client reports down (client.state `held`).
+    The Mac client names a mouse button `mouse_<button>`; the Windows and
+    Linux clients say ctrl, alt and win. Buttons go to the button slot, keys
+    are named as the brain names them, and a name the brain does not know is
+    left out: the client lets go of its own keys on `release all`."""
+    held.keys, held.button = [], None
+    for name in names:
+        k = name.strip().lower()
+        if k.startswith("mouse"):
+            held.button = k.removeprefix("mouse").lstrip("_") or "left"
+        elif (key := normalize_key(k)) and key not in held.keys:
+            held.keys.append(key)
+
+
 def release_all(held: HeldState) -> list[OSEvent]:
     evs = []
     if held.button:
@@ -183,5 +208,6 @@ def release_all(held: HeldState) -> list[OSEvent]:
         held.button = None
     while held.keys:
         k = held.keys.pop()
-        evs.append(OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=held.flags))
+        if k in KEY_CODES:  # letting go never fails on a name it does not know
+            evs.append(OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=held.flags))
     return evs

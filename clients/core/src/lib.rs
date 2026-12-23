@@ -7,10 +7,13 @@
 //! backends behind the traits in [`backend`].
 
 pub mod backend;
+pub mod consent;
 pub mod control;
+pub mod disclosure;
 pub mod fakes;
 pub mod lines;
 pub mod media;
+pub mod owner;
 pub mod plan;
 pub mod privacy;
 pub use freefall_protocol as protocol;
@@ -18,5 +21,6 @@ pub mod runner;
 pub mod safety;
 pub mod session;
 pub mod transport;
+pub mod typed;
 
 pub use session::{Client, ClientConfig};

@@ -7,7 +7,22 @@ struct PopoverView: View {
     @ObservedObject var state: AppState
     var openSettings: () -> Void = {}
     var openHistory: () -> Void = {}
+    /// The tallest the box may be on the screen it opens on
+    /// (`CommandBox.maxHeight`); nil for previews and `--shot` renders.
+    var maximumHeight: CGFloat?
+    @ViewState private var activityHeight: CGFloat = 0
     @FocusState var askFocused: Bool
+
+    /// The controller for the popover or the floating window. AppKit places
+    /// the popover from the view's size when the controller is attached, so
+    /// the measured size is set first: a size that changed after placing
+    /// pushed the box past the screen edge or under the menu bar (#854, #1007).
+    func makeController() -> NSHostingController<PopoverView> {
+        let host = NSHostingController(rootView: self)
+        host.sizingOptions = [.preferredContentSize]
+        host.view.setFrameSize(host.preferredContentSize)
+        return host
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -30,6 +45,28 @@ struct PopoverView: View {
                 updateNotice(note).padding(.horizontal, 14).padding(.top, 6)
             }
             mode.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 12)
+            if maximumHeight != nil {
+                // Its natural height until the screen runs out; then only the
+                // answer, the steps and Recent scroll, and the controls stay.
+                ScrollView {
+                    activity.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { activityHeight = $0 }
+                }
+                .frame(idealHeight: activityHeight, maxHeight: activityHeight)
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                activity
+            }
+            Divider().overlay(P.hairline)
+            footer.padding(.horizontal, 14).padding(.vertical, 9)
+        }
+        .frame(width: 360)
+        .frame(maxHeight: maximumHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(P.surface.opacity(Theme.Accessibility.reduceTransparency ? 1 : 0))
+    }
+
+    private var activity: some View {
+        VStack(spacing: 0) {
             if let a = state.answer {
                 Divider().overlay(P.hairline)
                 answerCard(a).padding(14)
@@ -40,11 +77,7 @@ struct PopoverView: View {
             }
             Divider().overlay(P.hairline)
             recent.padding(14)
-            Divider().overlay(P.hairline)
-            footer.padding(.horizontal, 14).padding(.vertical, 9)
         }
-        .frame(width: 360)
-        .background(P.surface.opacity(Theme.Accessibility.reduceTransparency ? 1 : 0))
     }
 
     var statusText: (String, Color) {
@@ -236,6 +269,9 @@ struct PopoverView: View {
                 if !state.answerIsProblem {  // an error is for reading, never for typing into an app
                     Button("Insert") { state.insertAnswer() }.buttonStyle(SecondaryButton())
                         .help("Types the answer into the field you were in, through the safety checks, in the current mode.")
+                } else {
+                    Button("Copy a report") { state.copyReport() }.buttonStyle(SecondaryButton())
+                        .help(DiagnosticReport.contents)
                 }
                 Spacer()
                 if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2) }

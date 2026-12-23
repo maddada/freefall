@@ -21,9 +21,10 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zx
 use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1};
 
 use freefall_client_core::backend::{Capture, Frame};
-use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+use freefall_client_core::privacy::{CapturePlan, WindowInfo, black_out};
 use freefall_client_core::protocol::DisplayInfo;
 
+use crate::focus;
 use crate::pixels::{self, Canvas, PixelFormat};
 
 fn e(err: impl std::fmt::Display) -> String {
@@ -496,13 +497,29 @@ impl Capture for WlrCapture {
         Vec::new()
     }
 
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        focus::password_manager_windows().unwrap_or_default()
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         if plan.keep.is_some() {
             return Err("Private mode is not available with wlr-screencopy".into());
         }
         let (out, canvas) = self.sc.copy_output(display)?;
         let r = region_in_pixels(&out, plan.region).ok_or("the region is off this display")?;
-        let canvas = crop(&canvas, r).fit_width(pixels::MAX_FRAME_WIDTH);
+        let mut canvas = crop(&canvas, r);
+        if plan.hide_password_managers {
+            // Hyprland and sway list their windows. An answer that fails there
+            // sends no frame, instead of one that may show a vault.
+            let now = match focus::password_manager_windows() {
+                Some(now) => now,
+                None if focus::known_compositor() => return Err("the window list could not be read".into()),
+                None => Vec::new(),
+            };
+            let hide = plan.hidden_after_grab(|| now);
+            black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+        }
+        let canvas = canvas.fit_width(pixels::frame_width());
         let jpeg = canvas.jpeg(pixels::JPEG_QUALITY)?;
         // For end-to-end tests: the last frame sent, as the brain sees it.
         if let Some(path) = std::env::var_os("FREEFALL_DEBUG_LAST_FRAME") {

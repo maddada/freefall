@@ -27,6 +27,18 @@ pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 pub const WHEEL_DELTA: i64 = 120;
 
+/// Wheel units for a count of scroll lines (positive up or left, as
+/// `PlannedEvent::Scroll`): a notch of `WHEEL_DELTA` is three lines
+/// (`LINES_PER_NOTCH`, Windows' default wheel scroll lines), so a line is 40
+/// units and the brain's 120 px notch is one Windows notch. None past the
+/// signed 16-bit range a wheel record or message carries.
+pub fn wheel_units(lines: i64) -> Option<i16> {
+    use freefall_client_core::plan::LINES_PER_NOTCH;
+    lines
+        .checked_mul(WHEEL_DELTA / LINES_PER_NOTCH)
+        .and_then(|units| i16::try_from(units).ok())
+}
+
 /// Left and right Shift, Ctrl, Alt and Windows keys: input must not start
 /// while the user holds one, or plain input would become a different
 /// shortcut. Side-specific codes, so a key the agent itself holds (left
@@ -163,6 +175,113 @@ pub fn typed(text: &str) -> Vec<Typed> {
     out
 }
 
+/// Drive mode's pause between typed characters, in milliseconds (public
+/// #939). One `SendInput` burst of KEYEVENTF_UNICODE records dropped and
+/// repeated characters in Windows 11 Notepad while SendInput accepted every
+/// record (a classic EDIT control took the same burst exactly). On the
+/// reporter's machine, 1 character per call with a ~15 ms pause was exact in
+/// 30 of 30 runs (and 9 of 9 on `main`), 8-character batches in 14 of 30,
+/// one batch in 3 of 10, and squeezing long lines down to 6 ms corrupted 1
+/// of 3 2,000-character runs (1,993/2,000 chars, edit distance 10). Keep the
+/// full 15 ms pause at every length. The brain refuses a Windows Drive `type`
+/// line over 1,000 characters (`WINDOWS_DRIVE_TYPE_CHARS` in `dispatch.py`), so
+/// a line takes at most about 15 s, inside its 30 s wait for the command.
+pub const TYPE_GAP_MS: u64 = 15;
+
+/// Drive mode types one character per SendInput call, with [`TYPE_GAP_MS`]
+/// between characters: each `Unicode` event becomes one event per character
+/// with a pause between them, and `drive` sends each run between pauses as
+/// its own call. The flags say which sleeps are those pauses (`drive` checks
+/// for a stop there). A character is never split (a surrogate pair stays in
+/// one call), and CR LF stays one Return, as `typed` sends it. Grapheme
+/// clusters of several characters (ZWJ emoji, flags, combining accents) do
+/// go out over several calls.
+pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
+    let mut out = Vec::with_capacity(events.len());
+    let mut gap = Vec::with_capacity(events.len());
+    for e in events {
+        let PlannedEvent::Unicode { text } = e else {
+            out.push(e.clone());
+            gap.push(false);
+            continue;
+        };
+        let text = text.replace("\r\n", "\n");
+        for (i, ch) in text.chars().enumerate() {
+            if i > 0 {
+                out.push(PlannedEvent::Sleep { ms: TYPE_GAP_MS });
+                gap.push(true);
+            }
+            out.push(PlannedEvent::Unicode { text: ch.to_string() });
+            gap.push(false);
+        }
+    }
+    (out, gap)
+}
+
+/// What drive mode checks before each typed character after the first
+/// (#939 review): a 2,000-character line types for seconds, and Esc twice,
+/// a takeover, held modifiers and the window in front are otherwise only
+/// looked at between commands. Any change stops the line.
+pub struct TypingWatch<'a> {
+    /// A count of user input the hooks saw (key or button down, scroll);
+    /// any change since the line began stops it, and so does `u64::MAX`,
+    /// which the caller reports when the hooks are lost.
+    pub user_input: &'a dyn Fn() -> u64,
+    /// `modifier_guard` for the keys held now, given what the agent holds.
+    pub modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
+    /// The window in front now.
+    pub front: &'a dyn Fn() -> isize,
+    /// Private mode: whether that window is the bound app's (always true otherwise).
+    pub on_target: &'a dyn Fn(isize) -> bool,
+    input_at_start: u64,
+    window: Option<isize>,
+}
+
+impl<'a> TypingWatch<'a> {
+    /// Takes the user-input count now: create it before the batch is sent.
+    pub fn new(
+        user_input: &'a dyn Fn() -> u64,
+        modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
+        front: &'a dyn Fn() -> isize,
+        on_target: &'a dyn Fn(isize) -> bool,
+    ) -> Self {
+        TypingWatch {
+            user_input,
+            modifiers,
+            front,
+            on_target,
+            input_at_start: user_input(),
+            window: None,
+        }
+    }
+
+    /// Ok while typing may go on. The window in front is taken at the first
+    /// check, after the line's first character, so a click earlier in the
+    /// same batch may still bring a window forward.
+    pub fn check(&mut self, held: &Held) -> Result<(), String> {
+        let input = (self.user_input)();
+        if input == u64::MAX {
+            return Err("interrupted: the input hooks are lost".into());
+        }
+        if input != self.input_at_start {
+            return Err("interrupted: user input while typing".into());
+        }
+        (self.modifiers)(held)?;
+        let now = (self.front)();
+        if !(self.on_target)(now) {
+            return Err("off_target_window: the target app is no longer in front".into());
+        }
+        match self.window {
+            None => self.window = Some(now),
+            Some(w) if w != now => {
+                return Err("off_target_window: another window came to the front while typing".into());
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+}
+
 /// One SendInput INPUT record, before it becomes the Win32 struct.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
@@ -248,7 +367,11 @@ pub fn require_on_target(
 /// Windows accepted. `held` follows each event whose records all went out.
 /// When Windows cuts a batch short (UIPI, a secure desktop), it lets go of
 /// everything the agent holds, including a key left down in the middle of
-/// an event (a Unicode character), and returns an error.
+/// an event (a Unicode character), and returns an error. Typed text goes one
+/// character per call (`pace_typing`, public #939). Each pause between typed
+/// characters goes through `pause`, which sleeps and then checks that typing
+/// may go on (`TypingWatch`); when it says no, everything held is let go and
+/// the error is returned, so a stop lands within one pause.
 pub fn drive(
     events: &[PlannedEvent],
     screen: VirtualScreen,
@@ -256,55 +379,10 @@ pub fn drive(
     held: &mut Held,
     send: &mut dyn FnMut(&[Record]) -> usize,
     sleep: &mut dyn FnMut(u64),
+    pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
-    drive_checked(events, screen, layout, held, send, sleep, &mut || Ok(()))
-}
-
-/// How long typing waits after each character (code point) before the next:
-/// Windows apps such as Notepad can merge a burst of VK_PACKET characters
-/// into repeats of the last one, so each goes out on its own. The pacing of
-/// Opensky's Windows typing (saadkamal/opensky, app/input-guard.js, MIT).
-pub const TYPE_PACE_MS: u64 = 15;
-
-/// Typed text one character at a time: every `Unicode` event becomes one
-/// event per code point (a surrogate pair stays together; CRLF is one line
-/// break), with a [`TYPE_PACE_MS`] sleep after each character that has
-/// another event after it. Batches split at sleeps, so each character is its
-/// own SendInput call (drive) or message (background), and
-/// [`drive_checked`] looks at the user and the front window before each one.
-pub fn paced(events: &[PlannedEvent]) -> Vec<PlannedEvent> {
-    let mut out = Vec::new();
-    for (i, e) in events.iter().enumerate() {
-        let PlannedEvent::Unicode { text } = e else {
-            out.push(e.clone());
-            continue;
-        };
-        let text = text.replace("\r\n", "\n");
-        let count = text.chars().count();
-        for (k, ch) in text.chars().enumerate() {
-            out.push(PlannedEvent::Unicode { text: ch.to_string() });
-            if k + 1 < count || i + 1 < events.len() {
-                out.push(PlannedEvent::Sleep { ms: TYPE_PACE_MS });
-            }
-        }
-    }
-    out
-}
-
-/// [`drive`] that calls `check` before every batch after the first (each
-/// batch follows a sleep, so with [`paced`] text before every character but
-/// the first). A failed check lets go of everything the agent holds and
-/// stops the rest: the user took over, pressed Esc, or the window in front
-/// changed.
-pub fn drive_checked(
-    events: &[PlannedEvent],
-    screen: VirtualScreen,
-    layout: &dyn Fn(char) -> Option<i16>,
-    held: &mut Held,
-    send: &mut dyn FnMut(&[Record]) -> usize,
-    sleep: &mut dyn FnMut(u64),
-    check: &mut dyn FnMut() -> Result<(), String>,
-) -> Result<(), String> {
+    let (paced, gaps) = pace_typing(events);
+    let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
         .map(|e| records_with(std::slice::from_ref(e), screen, layout))
@@ -312,19 +390,18 @@ pub fn drive_checked(
     let mut i = 0;
     while i < events.len() {
         if let PlannedEvent::Sleep { ms } = events[i] {
-            sleep(ms);
+            if !gaps[i] {
+                sleep(ms);
+            } else if let Err(e) = pause(ms, held) {
+                let release = release_records(held, screen, layout);
+                held.clear();
+                if !release.is_empty() {
+                    send(&release);
+                }
+                return Err(e);
+            }
             i += 1;
             continue;
-        }
-        if i > 0
-            && let Err(why) = check()
-        {
-            let release = release_records(held, screen, layout);
-            held.clear();
-            if !release.is_empty() {
-                send(&release);
-            }
-            return Err(why);
         }
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
@@ -359,6 +436,31 @@ pub fn drive_checked(
         i = end;
     }
     Ok(())
+}
+
+/// The keyboard layout the keys still held went down with. They go up with
+/// it too: by then another window, with another layout, may be in front,
+/// where a punctuation key (`hold ;`) maps to another key or to none, so the
+/// held key would stay down. `L` is the platform's layout handle.
+#[derive(Debug, Default)]
+pub struct HeldLayout<L>(Option<L>);
+
+impl<L: Copy> HeldLayout<L> {
+    /// The layout for a batch: the held keys' while any are held, else `front`.
+    pub fn for_batch(&self, front: L) -> L {
+        self.0.unwrap_or(front)
+    }
+
+    /// After a batch sent with `used`: kept while keys stay held, forgotten
+    /// once none do.
+    pub fn after_batch(&mut self, held: &Held, used: L) {
+        self.0 = (!held.is_empty()).then_some(used);
+    }
+
+    /// The layout to let every held key go with; forgotten afterwards.
+    pub fn for_release(&mut self, front: L) -> L {
+        self.0.take().unwrap_or(front)
+    }
 }
 
 /// Records that let go of everything in `held`.
@@ -474,21 +576,21 @@ pub fn records_with(
                 flags: buttons(*button).1,
             }),
             PlannedEvent::Scroll { dx, dy } => {
-                // Positive wheel deltas scroll up or right; the value is a signed 16-bit count.
-                // Checked: a huge or i64::MIN distance must be refused, not overflow.
-                let reach = dx
-                    .checked_abs()
-                    .zip(dy.checked_abs())
-                    .and_then(|(a, b)| a.max(b).checked_mul(WHEEL_DELTA));
-                if !matches!(reach, Some(r) if r <= 32767) {
+                // Lines are positive up or left; positive wheel deltas scroll
+                // up or right, so the horizontal sign flips. Checked: a huge
+                // or i64::MIN distance is refused, never overflowed.
+                let (Some(up), Some(left)) = (wheel_units(*dy), wheel_units(*dx)) else {
                     return Err("scroll distance exceeds the Windows wheel range".into());
-                }
-                for (flags, lines) in [(MOUSEEVENTF_WHEEL, *dy), (MOUSEEVENTF_HWHEEL, -*dx)] {
-                    if lines != 0 {
+                };
+                for (flags, data) in [
+                    (MOUSEEVENTF_WHEEL, i32::from(up)),
+                    (MOUSEEVENTF_HWHEEL, -i32::from(left)),
+                ] {
+                    if data != 0 {
                         out.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
-                            data: (lines * WHEEL_DELTA) as i32,
+                            data,
                             flags,
                         });
                     }
@@ -603,25 +705,26 @@ mod tests {
         );
         let r = records(&ev(PlannedEvent::Unicode { text: "é😀".into() }), screen).unwrap();
         assert_eq!(r.len(), 6, "one BMP unit plus a surrogate pair, down and up each");
-        let r = records(&ev(PlannedEvent::Scroll { dx: 1, dy: -2 }), screen).unwrap();
+        // Lines, positive up and left: 2 lines down, 1 line right.
+        let r = records(&ev(PlannedEvent::Scroll { dx: -1, dy: -2 }), screen).unwrap();
         assert_eq!(
             r,
             vec![
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -240,
+                    data: -80,
                     flags: MOUSEEVENTF_WHEEL
                 },
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -120,
+                    data: 40,
                     flags: MOUSEEVENTF_HWHEEL
                 },
             ]
         );
-        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
+        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 820 }), screen).is_err());
         for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
             assert!(
                 records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),
@@ -629,12 +732,96 @@ mod tests {
             );
         }
         assert_eq!(
-            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 273 }), screen)
+            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 819 }), screen)
                 .unwrap()
                 .len(),
             1
         );
         assert!(records(&ev(PlannedEvent::KeyDown { key: ";".into() }), screen).is_err());
+    }
+
+    #[test]
+    fn scroll_commands_scroll_the_pixels_asked_the_way_asked() {
+        // Public #1195 and #322: `scroll X Y DX DY` is in screenshot pixels,
+        // DY > 0 down and DX > 0 right. 40 px are a line and 120 px (the
+        // brain's NOTCH_PX) one notch of WHEEL_DELTA; the wheel's positive
+        // deltas scroll up and right.
+        use crate::background::{Msg, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, messages};
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 1920.0, 1080.0],
+            frame: [1920, 1080],
+        };
+        let screen = [0, 0, 1920, 1080];
+        let planned = |line: &str| plan(&parse(line).unwrap(), &map).unwrap();
+        let wheel = |line: &str| -> Vec<(u32, i32)> {
+            records(&planned(line), screen)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| match r {
+                    Record::Mouse { data, flags, .. } if flags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL) != 0 => {
+                        Some((flags, data))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // "scroll down" (360 px, three notches) scrolls down three notches.
+        assert_eq!(wheel("scroll 10 10 0 360"), [(MOUSEEVENTF_WHEEL, -360)]);
+        assert_eq!(wheel("scroll 10 10 0 -360"), [(MOUSEEVENTF_WHEEL, 360)]);
+        assert_eq!(
+            wheel("scroll 10 10 0 120"),
+            [(MOUSEEVENTF_WHEEL, -(WHEEL_DELTA as i32))]
+        );
+        // Most of a 1080-line frame is no longer out of range.
+        assert_eq!(wheel("scroll 10 10 0 918"), [(MOUSEEVENTF_WHEEL, -920)]);
+        // Small distances still move one line, the right way.
+        assert_eq!(wheel("scroll 10 10 0 3"), [(MOUSEEVENTF_WHEEL, -40)]);
+        assert_eq!(wheel("scroll 10 10 0 -59"), [(MOUSEEVENTF_WHEEL, 40)]);
+        // DX > 0 scrolls right: positive horizontal wheel data.
+        assert_eq!(wheel("scroll 10 10 120 0"), [(MOUSEEVENTF_HWHEEL, 120)]);
+        assert_eq!(wheel("scroll 10 10 -120 0"), [(MOUSEEVENTF_HWHEEL, -120)]);
+        assert_eq!(
+            wheel("scroll 10 10 80 -120"),
+            [(MOUSEEVENTF_WHEEL, 120), (MOUSEEVENTF_HWHEEL, 80)]
+        );
+        // The largest distance a 16-bit wheel delta carries (819 lines), and past it.
+        assert_eq!(wheel("scroll 10 10 0 32760"), [(MOUSEEVENTF_WHEEL, -32_760)]);
+        assert!(records(&planned("scroll 10 10 0 32800"), screen).is_err());
+        // Background mode posts the same deltas.
+        assert_eq!(
+            messages(&planned("scroll 10 10 0 360")).unwrap(),
+            [Msg::Wheel {
+                msg: WM_MOUSEWHEEL,
+                x: 10.5,
+                y: 10.5,
+                delta: -360
+            }]
+        );
+        assert_eq!(
+            messages(&planned("scroll 10 10 80 -120")).unwrap(),
+            [
+                Msg::Wheel {
+                    msg: WM_MOUSEWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: 120
+                },
+                Msg::Wheel {
+                    msg: WM_MOUSEHWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: 80
+                },
+            ]
+        );
+        assert!(
+            messages(&planned("scroll 10 10 0 32800"))
+                .unwrap_err()
+                .contains("wheel range")
+        );
     }
 
     #[test]
@@ -695,6 +882,93 @@ mod tests {
     }
 
     #[test]
+    fn a_held_punctuation_key_goes_up_as_it_went_down_only_with_the_same_layout() {
+        // From public #1561 (fiodorov9): another window's layout maps ';'
+        // elsewhere (here 'Z', as on Dvorak) or to a shifted key, which is
+        // dropped, so the layout a key went down with must be kept.
+        let us = |c: char| (c == ';').then_some(0x00BA);
+        let other = |c: char| (c == ';').then_some(0x005A);
+        let shifted = |c: char| (c == ';').then_some(0x01BC);
+        let mut held = Held::default();
+        let mut down = Vec::new();
+        drive(
+            &[PlannedEvent::KeyDown { key: ";".into() }],
+            SCREEN,
+            &us,
+            &mut held,
+            &mut |b| {
+                down.extend_from_slice(b);
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        let vk = |r: &[Record]| match r {
+            [Record::Key { vk, .. }] => Some(*vk),
+            _ => None,
+        };
+        assert_eq!(vk(&down), Some(0xBA));
+        assert_eq!(vk(&release_records(&held, SCREEN, &us)), Some(0xBA));
+        assert_eq!(
+            vk(&release_records(&held, SCREEN, &other)),
+            Some(0x5A),
+            "another key goes up"
+        );
+        assert!(release_records(&held, SCREEN, &shifted).is_empty(), "no key goes up");
+    }
+
+    /// Layout handles 1 (US: ';' is 0xBA) and 2 (';' is Z's key).
+    fn layout_of(id: u8) -> impl Fn(char) -> Option<i16> {
+        move |c| (c == ';').then_some(if id == 1 { 0x00BA } else { 0x005A })
+    }
+
+    /// One drive batch the way win/input.rs sends it, with `front` in front.
+    fn batch(events: &[PlannedEvent], front: u8, held: &mut Held, pin: &mut HeldLayout<u8>) -> Vec<Record> {
+        let layout = pin.for_batch(front);
+        let mut sent = Vec::new();
+        drive(
+            events,
+            SCREEN,
+            &layout_of(layout),
+            held,
+            &mut |b| {
+                sent.extend_from_slice(b);
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        pin.after_batch(held, layout);
+        sent
+    }
+
+    #[test]
+    fn held_keys_go_up_with_the_layout_they_went_down_with() {
+        let vk = |r: &[Record]| match r {
+            [Record::Key { vk, .. }] => Some(*vk),
+            _ => None,
+        };
+        let (mut held, mut pin) = (Held::default(), HeldLayout::default());
+        let down = batch(&[PlannedEvent::KeyDown { key: ";".into() }], 1, &mut held, &mut pin);
+        assert_eq!(vk(&down), Some(0xBA));
+        // Another window, with layout 2, is now in front.
+        let up = batch(&[PlannedEvent::KeyUp { key: ";".into() }], 2, &mut held, &mut pin);
+        assert_eq!(vk(&up), Some(0xBA), "the key that went down goes up");
+        assert!(held.is_empty());
+        // Nothing held: the front window's layout again.
+        let press = batch(&[PlannedEvent::KeyDown { key: ";".into() }], 2, &mut held, &mut pin);
+        assert_eq!(vk(&press), Some(0x5A));
+
+        // release all / Esc twice / a takeover: the same rule.
+        let layout = pin.for_release(1);
+        assert_eq!(vk(&release_records(&held, SCREEN, &layout_of(layout))), Some(0x5A));
+        held.clear();
+        assert_eq!(pin.for_batch(1), 1, "forgotten after the release");
+    }
+
+    #[test]
     fn drive_tracks_holds_and_sleeps_between_batches() {
         let mut held = Held::default();
         let mut sent: Vec<Vec<Record>> = Vec::new();
@@ -715,6 +989,7 @@ mod tests {
                 b.len()
             },
             &mut |ms| slept.push(ms),
+            &mut |_, _| panic!("no typed text, so no typing pause"),
         )
         .unwrap();
         assert_eq!(sent.len(), 2, "split at the sleep");
@@ -741,6 +1016,289 @@ mod tests {
     }
 
     #[test]
+    fn typing_is_split_into_one_character_per_event() {
+        let events = [
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::Unicode {
+                text: "a😀\r\nb".into(),
+            },
+            PlannedEvent::Unicode { text: String::new() },
+            PlannedEvent::Sleep { ms: 5 },
+        ];
+        let gap = PlannedEvent::Sleep { ms: TYPE_GAP_MS };
+        let ch = |s: &str| PlannedEvent::Unicode { text: s.into() };
+        let (paced, gaps) = pace_typing(&events);
+        assert_eq!(
+            gaps,
+            [false, false, true, false, true, false, true, false, false],
+            "only the pauses between characters are typing pauses, not the plan's own sleep"
+        );
+        assert_eq!(
+            paced,
+            vec![
+                PlannedEvent::KeyDown { key: "shift".into() },
+                ch("a"),
+                gap.clone(),
+                ch("😀"), // a surrogate pair stays one character
+                gap.clone(),
+                ch("\n"), // CR LF is one Return, as typed() sends it
+                gap.clone(),
+                ch("b"),
+                PlannedEvent::Sleep { ms: 5 },
+            ]
+        );
+    }
+
+    #[test]
+    fn drive_types_one_character_per_sendinput_call() {
+        // Public #939: one SendInput burst of the whole text dropped and
+        // repeated characters in Windows 11 Notepad.
+        let mut held = Held::default();
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let mut paused = Vec::new();
+        drive(
+            &[PlannedEvent::Unicode {
+                text: "hi😀\r\n".into(),
+            }],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                b.len()
+            },
+            &mut |_| panic!("typing pauses go through pause"),
+            &mut |ms, _| {
+                paused.push(ms);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let sizes: Vec<usize> = sent.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![2, 2, 4, 2], "h, i, the surrogate pair, one Return");
+        assert_eq!(paused, vec![TYPE_GAP_MS; 3]);
+        assert_eq!(
+            sent[3],
+            vec![
+                Record::Key {
+                    vk: VK_RETURN,
+                    scan: 0,
+                    flags: 0
+                },
+                Record::Key {
+                    vk: VK_RETURN,
+                    scan: 0,
+                    flags: KEYEVENTF_KEYUP
+                },
+            ]
+        );
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_stop_mid_line_ends_typing_within_one_pause_and_releases_held_keys() {
+        // #939 review: Esc twice, a takeover or the brain's stop must not
+        // wait for the whole line.
+        let mut held = Held::default();
+        let mut sent: Vec<Vec<Record>> = Vec::new();
+        let stop = std::cell::Cell::new(false);
+        let mut pauses = 0;
+        let r = drive(
+            &[
+                PlannedEvent::KeyDown { key: "shift".into() },
+                PlannedEvent::Unicode { text: "abcdef".into() },
+            ],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.push(b.to_vec());
+                if sent.len() == 2 {
+                    stop.set(true); // the user presses Esc while 'b' goes out
+                }
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, h| {
+                pauses += 1;
+                assert_eq!(h.names(), ["shift"], "the pause sees what the agent holds");
+                if stop.get() {
+                    Err("interrupted: user input while typing".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(r.unwrap_err(), "interrupted: user input while typing");
+        assert_eq!(pauses, 2, "stopped at the first pause after the stop");
+        assert_eq!(
+            sent.len(),
+            3,
+            "shift + a, then b, then the release; c to f never go out"
+        );
+        assert_eq!(
+            sent[2],
+            vec![Record::Key {
+                vk: 0xA0,
+                scan: 0,
+                flags: KEYEVENTF_KEYUP
+            }],
+            "shift is let go"
+        );
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn typing_watch_stops_on_input_modifiers_hooks_lost_and_window_changes() {
+        use std::cell::Cell;
+        let input = Cell::new(7u64);
+        let modifier_down = Cell::new(false);
+        let front = Cell::new(100isize);
+        let target_windows = [100isize, 101];
+        let user_input = || input.get();
+        let modifiers = |_: &Held| {
+            if modifier_down.get() {
+                Err("bad_command: release Shift".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let front_now = || front.get();
+        let on_target = |w: isize| target_windows.contains(&w);
+        let held = Held::default();
+        let reset = || {
+            input.set(7);
+            modifier_down.set(false);
+            front.set(100);
+        };
+        let watch = || TypingWatch::new(&user_input, &modifiers, &front_now, &on_target);
+
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        assert!(w.check(&held).is_ok(), "nothing changed");
+        input.set(8); // a key or button press, or a scroll, by the user
+        assert!(w.check(&held).unwrap_err().starts_with("interrupted"));
+
+        reset();
+        let mut w = watch();
+        input.set(u64::MAX); // the hooks are lost
+        assert!(w.check(&held).unwrap_err().contains("hooks are lost"));
+
+        reset();
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        modifier_down.set(true);
+        assert!(w.check(&held).unwrap_err().contains("Shift"));
+
+        reset();
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(200); // Private mode: the user switched to another app
+        assert!(w.check(&held).unwrap_err().contains("no longer in front"));
+
+        reset();
+        let mut w = watch();
+        assert!(w.check(&held).is_ok());
+        front.set(101); // still the target app, but another of its windows
+        assert!(w.check(&held).unwrap_err().contains("another window"));
+    }
+
+    #[test]
+    fn a_target_change_mid_line_stops_typing_in_drive() {
+        use std::cell::Cell;
+        let front = Cell::new(1isize);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let on_target = |w: isize| w == 1;
+        let mut watch = TypingWatch::new(&user_input, &modifiers, &front_now, &on_target);
+        let mut held = Held::default();
+        let mut typed = 0;
+        let r = drive(
+            &[PlannedEvent::Unicode { text: "hello".into() }],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                typed += 1;
+                if typed == 3 {
+                    front.set(2); // another app comes to the front after 'l'
+                }
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, h| watch.check(h),
+        );
+        assert!(r.unwrap_err().starts_with("off_target_window"));
+        assert_eq!(typed, 3, "h, e, l; the rest never goes to the other app");
+    }
+
+    #[test]
+    fn long_lines_keep_the_measured_typing_pause() {
+        // Public #939: squeezing long lines down to 6 ms corrupted Windows 11
+        // Notepad (1/3 at 2,000 chars). Every length up to MAX_TYPE_CHARS
+        // keeps the full TYPE_GAP_MS pause. The brain sends Windows Drive at
+        // most 1,000 characters in one line (dispatch.py), ~15 s of pauses.
+        use freefall_client_core::lines::MAX_TYPE_CHARS;
+        let pause_list = |text: String| -> Vec<u64> {
+            let (paced, gaps) = pace_typing(&[PlannedEvent::Unicode { text }]);
+            paced
+                .iter()
+                .zip(gaps)
+                .filter_map(|(e, g)| match e {
+                    PlannedEvent::Sleep { ms } if g => Some(*ms),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(pause_list(String::new()).is_empty());
+        assert!(pause_list("a".into()).is_empty());
+        for n in [2, 100, 801, 802, 1000, 1500, MAX_TYPE_CHARS] {
+            let pauses = pause_list("a".repeat(n));
+            assert_eq!(pauses.len(), n - 1, "{n} characters");
+            assert!(
+                pauses.iter().all(|&ms| ms == TYPE_GAP_MS),
+                "{n} characters must keep TYPE_GAP_MS"
+            );
+        }
+        // CRLF collapses to one Return, so 1,000 CRLF pairs have 999 pauses.
+        let crlf_pauses = pause_list("\r\n".repeat(1000));
+        assert_eq!(crlf_pauses.len(), 999);
+        assert!(crlf_pauses.iter().all(|&ms| ms == TYPE_GAP_MS));
+        // The longest line the brain sends Windows Drive (1,000 characters)
+        // pauses at most half of the brain's 30 s wait for the command.
+        let max_pauses_ms: u64 = pause_list("a".repeat(1_000)).into_iter().sum();
+        assert_eq!(max_pauses_ms, 999 * TYPE_GAP_MS);
+        assert!(max_pauses_ms <= 15_000);
+        // A stop mid-line still cuts a MAX_TYPE_CHARS line at the next pause.
+        let mut held = Held::default();
+        let sent = std::cell::Cell::new(0usize);
+        let err = drive(
+            &[PlannedEvent::Unicode {
+                text: "a".repeat(MAX_TYPE_CHARS),
+            }],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |b| {
+                sent.set(sent.get() + 1);
+                b.len()
+            },
+            &mut |_| panic!("typing pauses go through pause"),
+            &mut |ms, _| {
+                assert_eq!(ms, TYPE_GAP_MS);
+                if sent.get() == 5 {
+                    Err("interrupted: user input while typing".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "interrupted: user input while typing");
+        assert_eq!(sent.get(), 5);
+    }
+
+    #[test]
     fn a_cut_short_batch_releases_everything_held_and_the_half_typed_key() {
         let mut held = Held::default();
         held.apply(&PlannedEvent::KeyDown { key: "shift".into() }); // from an earlier post
@@ -761,6 +1319,7 @@ mod tests {
                 if std::mem::take(&mut first) { 2 } else { b.len() }
             },
             &mut |_| {},
+            &mut |_, _| Ok(()),
         );
         assert!(r.unwrap_err().contains("released"));
         assert!(held.is_empty());
@@ -798,7 +1357,8 @@ mod tests {
                     calls += 1;
                     0
                 },
-                &mut |_| {}
+                &mut |_| {},
+                &mut |_, _| Ok(())
             )
             .is_err()
         );
@@ -854,71 +1414,6 @@ mod tests {
             )
             .is_ok()
         );
-    }
-
-    #[test]
-    fn typing_is_paced_one_character_at_a_time() {
-        let u = |t: &str| PlannedEvent::Unicode { text: t.into() };
-        let pace = PlannedEvent::Sleep { ms: TYPE_PACE_MS };
-        assert_eq!(
-            paced(&[u("a😀\r\nb")]),
-            vec![
-                u("a"),
-                pace.clone(),
-                u("😀"),
-                pace.clone(),
-                u("\n"),
-                pace.clone(),
-                u("b"),
-            ]
-        );
-        let enter = PlannedEvent::KeyDown { key: "return".into() };
-        assert_eq!(
-            paced(&[u("hi"), enter.clone()]),
-            vec![u("h"), pace.clone(), u("i"), pace.clone(), enter.clone()]
-        );
-        assert_eq!(paced(std::slice::from_ref(&enter)), vec![enter]);
-        // A surrogate pair is one SendInput call: two units, down and up each.
-        let r = records(&[u("😀")], [0, 0, 100, 100]).unwrap();
-        assert_eq!(r.len(), 4);
-    }
-
-    #[test]
-    fn a_failed_check_stops_typing_and_lets_go() {
-        let events = paced(&[
-            PlannedEvent::KeyDown { key: "shift".into() },
-            PlannedEvent::Unicode { text: "abc".into() },
-        ]);
-        let mut held = Held::default();
-        let mut sent: Vec<Vec<Record>> = Vec::new();
-        let mut checks = 0;
-        let r = drive_checked(
-            &events,
-            [0, 0, 100, 100],
-            &no_layout,
-            &mut held,
-            &mut |b| {
-                sent.push(b.to_vec());
-                b.len()
-            },
-            &mut |_| {},
-            &mut || {
-                checks += 1;
-                if checks == 2 { Err("takeover".into()) } else { Ok(()) }
-            },
-        );
-        assert_eq!(r.unwrap_err(), "takeover");
-        // Shift + "a" in the first batch, "b" after the first check, then the release.
-        assert_eq!(sent.len(), 3);
-        assert_eq!(
-            sent[2],
-            vec![Record::Key {
-                vk: 0xA0,
-                scan: 0,
-                flags: KEYEVENTF_KEYUP
-            }]
-        );
-        assert!(held.is_empty());
     }
 
     #[test]

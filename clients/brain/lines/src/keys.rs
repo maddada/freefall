@@ -1,6 +1,6 @@
 //! Key names: the canonical names the brain plans with, their aliases, and
-//! `cmd+shift+t` combos. Port of `freefall/act/keys.py` (names only;
-//! the macOS key codes stay with the clients).
+//! `cmd+shift+t` combos, and the macOS key codes and modifier flags
+//! `act.events` plans with. Port of `freefall/act/keys.py`.
 
 use freefall_pycompat::text::{len, lower, strip};
 
@@ -154,6 +154,41 @@ pub const MODIFIERS: &[&str] = &[
     "rightoption",
     "rightcmd",
 ];
+
+/// The macOS virtual key code of each name in [`KEY_NAMES`], in the same
+/// order (`KEY_CODES` in keys.py): what `act.events` posts.
+pub const KEY_CODE_VALUES: &[u16] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 31, 32, 34, 35, 37, 38, 40, 45, 46, 18, 19, 20, 21, 22,
+    23, 25, 26, 28, 29, 24, 24, 27, 30, 33, 39, 41, 42, 43, 44, 47, 50, 36, 48, 49, 51, 53, 117, 115, 119, 116, 121,
+    123, 124, 125, 126, 114, 57, 122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 72, 73, 74, 55, 56, 58, 59,
+    63, 54, 60, 61, 62,
+];
+
+/// Modifier flag bits (`MODIFIER_FLAGS` in keys.py); a right-hand key sets
+/// the same bit as its left-hand twin.
+pub const MODIFIER_FLAGS: &[(&str, u64)] = &[
+    ("shift", 0x00020000),
+    ("control", 0x00040000),
+    ("option", 0x00080000),
+    ("cmd", 0x00100000),
+    ("fn", 0x00800000),
+    ("rightshift", 0x00020000),
+    ("rightcontrol", 0x00040000),
+    ("rightoption", 0x00080000),
+    ("rightcmd", 0x00100000),
+];
+
+/// The key code of a canonical key name.
+pub fn key_code(k: &str) -> Option<u16> {
+    KEY_NAMES.iter().position(|n| *n == k).map(|i| KEY_CODE_VALUES[i])
+}
+
+/// `flags_for`: the modifier flag bits of these keys (others add nothing).
+pub fn flags_for<'a>(keys: impl IntoIterator<Item = &'a str>) -> u64 {
+    keys.into_iter()
+        .filter_map(|k| MODIFIER_FLAGS.iter().find(|(m, _)| *m == k).map(|(_, f)| *f))
+        .fold(0, |a, f| a | f)
+}
 
 pub fn is_key(k: &str) -> bool {
     KEY_NAMES.contains(&k)

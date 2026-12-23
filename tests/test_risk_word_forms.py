@@ -125,6 +125,11 @@ FORMS = [
     "भेजना",
     "हटाया",
     "भुगतान करना",  # hi
+    "bhej do",
+    "hata dein",
+    "kharidna",
+    "bhugtan karna",
+    "order kar do",  # hi in Latin script (tests/test_risk_words_hinglish.py)
     "已删除",
     "正在发送",  # zh
     "送信済み",
@@ -171,6 +176,8 @@ def test_word_forms_trigger_the_name_floor(name):
         "Transference",
         "Deleted Items",
         "Paid",
+        "Bhejne wala",
+        "Kharidari",
     ],
 )
 def test_longer_words_and_states_do_not_match(text):

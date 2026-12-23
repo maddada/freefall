@@ -4,7 +4,7 @@
 //! here, so the mapping and the privacy rules are tested on any OS.
 
 use freefall_client_core::backend::AxAction;
-use freefall_client_core::privacy::{AxNode, TargetBinding};
+use freefall_client_core::privacy::{AxNode, SECURE_BACKGROUND_FOCUS, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
 /// UIA_*ControlTypeId values.
@@ -59,21 +59,47 @@ pub mod property {
     pub const PROCESS_ID: i32 = 30002;
     pub const CONTROL_TYPE: i32 = 30003;
     pub const NAME: i32 = 30005;
+    pub const HAS_KEYBOARD_FOCUS: i32 = 30008;
     pub const IS_ENABLED: i32 = 30010;
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
+    pub const CLASS_NAME: i32 = 30012;
+    /// WindowPattern.IsModal.
+    pub const WINDOW_IS_MODAL: i32 = 30077;
+    /// Windows 10 1809 and later; added to the cache request when the
+    /// system knows it (an older one refuses the id).
+    pub const IS_DIALOG: i32 = 30174;
+    pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
 
-    pub const CACHED: [i32; 8] = [
+    pub const CACHED: [i32; 10] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
         NAME,
+        HAS_KEYBOARD_FOCUS,
         IS_ENABLED,
         AUTOMATION_ID,
         HELP_TEXT,
         IS_PASSWORD,
+        NATIVE_WINDOW_HANDLE,
     ];
+
+    /// Cached too, each only when the system accepts it: they tell a dialog
+    /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
+    pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+}
+
+/// The window class of a classic Win32 dialog box (MessageBox, the common
+/// dialogs, DialogBox).
+pub const DIALOG_CLASS: &str = "#32770";
+
+/// A dialog or alert: UIA's IsDialog (set by apps and browsers for
+/// role="dialog" and role="alertdialog"), a modal window (WindowPattern
+/// IsModal), or a classic Win32 dialog box window. Its name and text are the
+/// `dialog` of every element in it.
+pub fn is_dialog(e: &UiaElement) -> bool {
+    e.is_dialog || e.is_modal || (e.control_type == control::WINDOW && e.class_name == DIALOG_CLASS)
 }
 
 /// Longest field value put in an element table.
@@ -118,9 +144,20 @@ pub struct UiaElement {
     pub is_enabled: bool,
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
+    /// UIA_HasKeyboardFocusPropertyId (true only while the app is in front),
+    /// or the element is the target's focus window (`mark_focus_window`).
+    pub has_keyboard_focus: bool,
+    /// UIA_NativeWindowHandlePropertyId (0 for windowless elements).
+    pub native_window: isize,
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// UIA_ClassNamePropertyId.
+    pub class_name: String,
+    /// UIA_IsDialogPropertyId.
+    pub is_dialog: bool,
+    /// UIA_WindowIsModalPropertyId.
+    pub is_modal: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -141,16 +178,31 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         value: if e.is_password { None } else { e.value.clone() },
         enabled: e.is_enabled,
         secure: e.is_password,
+        focused: e.has_keyboard_focus,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
             pid: e.process_id,
             start_time,
         }),
         rect: e.rect,
+        dialog: !e.is_password && is_dialog(e),
         children: if e.is_password {
             Vec::new()
         } else {
             e.children.iter().map(|c| to_ax(c, start_time)).collect()
         },
+    }
+}
+
+/// Background mode posts keys to the target's focus window
+/// (GetGUIThreadInfo) even while another app is in front, when UIA reports
+/// no keyboard focus: the element that is that window counts as focused, so
+/// a Win32 password edit there is known to take the typing.
+pub fn mark_focus_window(e: &mut UiaElement, hwnd: isize) {
+    if hwnd != 0 && e.native_window == hwnd {
+        e.has_keyboard_focus = true;
+    }
+    for c in &mut e.children {
+        mark_focus_window(c, hwnd);
     }
 }
 
@@ -170,7 +222,8 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
 
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
-/// role and names, rect within a pixel. None when it is gone.
+/// role and names, rect within a pixel. A password field is found by its
+/// role and rect only, as the table lists it. None when it is gone.
 pub fn locate<'a>(
     roots: &'a [UiaElement],
     el: &AxElement,
@@ -183,8 +236,14 @@ pub fn locate<'a>(
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
     ) -> Option<&'a UiaElement> {
-        if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
+        if start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
             return None;
+        }
+        let close = |a: i64, b: i64| (a - b).abs() <= 1;
+        let rect_close = |r: [i64; 4]| close(r[0], el.x) && close(r[1], el.y) && close(r[2], el.w) && close(r[3], el.h);
+        if e.is_password {
+            // Never anything under it.
+            return (el.role == SECURE_ROLE && rect_close(e.rect)).then_some(e);
         }
         let n = to_ax(
             &UiaElement {
@@ -193,7 +252,6 @@ pub fn locate<'a>(
             },
             start_time,
         );
-        let close = |a: i64, b: i64| (a - b).abs() <= 1;
         if n.role == el.role
             && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
                 == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
@@ -236,17 +294,20 @@ impl UiaAct {
 
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
-/// typed text is appended to it. `background` is the session mode: in
-/// Background mode the client must not steal foreground focus (#747), so
-/// actions whose whole point is focusing are refused with a recoverable
+/// typed text is appended to it. A password field is only focused (`focus`
+/// and `press`); the session types keys into it after the user's yes.
+/// `background` is the session mode: in Background mode the client must not
+/// steal foreground focus (#747), so actions whose whole point is focusing
+/// (a password field's too) are refused with a recoverable
 /// `background_focus` error the planner can work around (invoke by
 /// coordinate, or switch modes). Invoke/SetValue still run: refusing
 /// them would break background element work entirely, and whether the
 /// target window incidentally activates is the app's doing, reported
 /// honestly in the issue thread for the maintainer's call.
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
-    if e.is_password {
-        return Err("bad_command: secure text fields are never read or typed by element".into());
+    if background && e.is_password {
+        // Every action on it would focus it: click it, then type.
+        return Err(SECURE_BACKGROUND_FOCUS.into());
     }
     if background {
         let wants_focus = match action {
@@ -258,6 +319,12 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         if wants_focus {
             return Err("background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode".into());
         }
+    }
+    if e.is_password {
+        return match action {
+            AxAction::Focus | AxAction::Press => Ok(UiaAct::Focus),
+            AxAction::Insert(_) => Err("bad_command: secure text fields are never read or typed by element".into()),
+        };
     }
     let p = e.patterns;
     let field = matches!(role(e.control_type), "field" | "combobox" | "document");
@@ -294,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_controls_and_never_lists_password_fields_or_other_processes() {
+    fn maps_controls_lists_password_fields_by_role_and_frame_only_and_never_other_processes() {
         let me = TargetBinding {
             pid: 10,
             start_time: 99,
@@ -321,13 +388,77 @@ mod tests {
         let node = to_ax(&window, &start);
         assert_eq!(node.children[1].value, None);
         let (table, _) = element_table(&[node], me, [400, 300]);
-        let names: Vec<_> = table
-            .iter()
-            .map(|e| (e.role.as_str(), e.title.clone().unwrap()))
-            .collect();
-        assert_eq!(names, vec![("field", "User".to_string()), ("button", "OK".to_string())]);
+        let names: Vec<_> = table.iter().map(|e| (e.role.as_str(), e.title.clone())).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("field", Some("User".to_string())),
+                ("password", None),
+                ("button", Some("OK".to_string()))
+            ]
+        );
+        // The password row: role and frame only, never its name or value.
+        assert_eq!((table[1].x, table[1].y, table[1].w, table[1].h), (0, 40, 100, 20));
+        let listed = format!("{table:?}");
+        assert!(!listed.contains("hunter2") && !listed.contains("Password"), "{listed}");
         assert_eq!(role(control::SPLIT_BUTTON), "button");
         assert_eq!(role(12345), "group");
+    }
+
+    #[test]
+    fn a_button_in_a_dialog_carries_its_text() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            ..Default::default()
+        };
+        type Mark = fn(&mut UiaElement);
+        let dialogs: [(&str, Mark); 4] = [
+            ("IsDialog", |d| d.is_dialog = true),
+            ("modal window", |d| d.is_modal = true),
+            ("Win32 dialog box", |d| d.class_name = DIALOG_CLASS.into()),
+            ("pane with IsDialog (a web dialog)", |d| {
+                d.control_type = 50033; // Pane
+                d.is_dialog = true;
+            }),
+        ];
+        for (what, mark) in dialogs {
+            let mut d = el(control::WINDOW, "Delete report?", [50, 50, 300, 200]);
+            mark(&mut d);
+            d.children = vec![
+                el(control::TEXT, "This cannot be undone.", [60, 60, 200, 20]),
+                el(control::BUTTON, "OK", [60, 150, 50, 20]),
+            ];
+            let mut main = el(control::WINDOW, "Reports", [0, 0, 400, 300]);
+            main.children = vec![el(control::BUTTON, "New", [10, 10, 50, 20]), d];
+            let (table, _) = element_table(&[to_ax(&main, &start)], me, [400, 300]);
+            let dialog = |t: &str| {
+                table
+                    .iter()
+                    .find(|e| e.title.as_deref() == Some(t))
+                    .unwrap()
+                    .dialog
+                    .clone()
+            };
+            assert_eq!(
+                dialog("OK").as_deref(),
+                Some("Delete report? This cannot be undone."),
+                "{what}"
+            );
+            assert_eq!(dialog("New"), None, "{what}: outside the dialog");
+        }
+        // An ordinary window, and a pane that only has the dialog class name, are not dialogs.
+        let mut pane = el(50033, "x", [0, 0, 1, 1]);
+        pane.class_name = DIALOG_CLASS.into();
+        assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
     }
 
     #[test]
@@ -417,6 +548,32 @@ mod tests {
             locate(std::slice::from_ref(&window), button, &start, reused).is_none(),
             "pid reused"
         );
+        // The password row is found by role and rect (for focus #N and a
+        // confirmed type #N), never by a name.
+        let pw = table.iter().find(|e| e.role == "password").unwrap();
+        assert_eq!(pw.title, None);
+        assert_eq!(locate(std::slice::from_ref(&window), pw, &start, me).unwrap().handle, 3);
+    }
+
+    #[test]
+    fn the_focus_window_marks_a_password_edit_focused() {
+        let (mut window, me) = fixture();
+        window.children[0].native_window = 0x1234;
+        window.children[1].native_window = 0x5678;
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let typing_secure =
+            |w: &UiaElement| freefall_client_core::privacy::types_into_secure(&[to_ax(w, &start)], me, None);
+        assert!(!typing_secure(&window));
+        let mut plain = window.clone();
+        mark_focus_window(&mut plain, 0x5678);
+        assert!(!typing_secure(&plain), "the Name field has focus");
+        mark_focus_window(&mut window, 0x1234);
+        assert!(window.children[0].has_keyboard_focus);
+        assert!(typing_secure(&window), "the password edit is the focus window");
+        mark_focus_window(&mut window, 0);
+        let mut fg = fixture().0;
+        fg.children[0].has_keyboard_focus = true; // UIA HasKeyboardFocus, app in front
+        assert!(typing_secure(&fg));
     }
 
     #[test]
@@ -436,8 +593,14 @@ mod tests {
         let empty = plan_act(field, &insert, Some(""), false).unwrap();
         assert_eq!(empty, UiaAct::SetValue("lo".into()));
         assert!(plan_act(field, &insert, None, false).is_err());
-        assert!(plan_act(pw, &AxAction::Insert("secret".into()), None, false).is_err());
-        assert!(plan_act(pw, &AxAction::Press, None, false).is_err());
+        assert!(plan_act(pw, &AxAction::Insert("secret".into()), Some(""), false).is_err());
+        assert_eq!(plan_act(pw, &AxAction::Press, None, false).unwrap(), UiaAct::Focus);
+        assert_eq!(plan_act(pw, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+        // Background: every action on a password field would focus it and
+        // steal the foreground: refused with the click-then-type hint.
+        for a in [AxAction::Press, AxAction::Focus, AxAction::Insert("secret".into())] {
+            assert_eq!(plan_act(pw, &a, Some(""), true).unwrap_err(), SECURE_BACKGROUND_FOCUS);
+        }
         let mut check = UiaElement {
             control_type: control::CHECK_BOX,
             ..Default::default()
@@ -480,7 +643,11 @@ mod tests {
             ..Default::default()
         };
         pw.patterns.default_action = true;
-        assert!(plan_act(&pw, &AxAction::Press, None, false).is_err());
+        assert_eq!(
+            plan_act(&pw, &AxAction::Press, None, false).unwrap(),
+            UiaAct::Focus,
+            "focus only"
+        );
         let mut other = UiaElement {
             control_type: control::BUTTON,
             ..Default::default()
@@ -498,7 +665,7 @@ mod tests {
         assert!(!reads_value(control::DOCUMENT, false, false), "documents can be huge");
         assert_eq!(clip_value(&"x".repeat(500)).len(), MAX_VALUE_CHARS);
         assert!(
-            !property::CACHED.contains(&30045),
+            !property::CACHED.contains(&30045) && !property::DIALOG.contains(&30045),
             "the value is never in the cache request"
         );
     }

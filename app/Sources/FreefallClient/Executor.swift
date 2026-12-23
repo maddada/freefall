@@ -138,6 +138,67 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    /// Private mode: the process instance capture is bound to (the app the
+    /// user shares). The session sets it; nil falls back to the target app
+    /// by name, taken once per command.
+    public var boundTarget: () -> ProcessIdentity? = { nil }
+    /// The process instance is still the one running under its pid.
+    public var targetAlive: (ProcessIdentity) -> Bool = { ProcessIdentity.stillBound($0, current: ProcessIdentity.of($0.pid)) }
+
+    func keyTarget() -> ProcessIdentity? {
+        if let bound = boundTarget() { return bound }
+        return targetApp.flatMap { Apps.find($0)?.processIdentifier }.flatMap { ProcessIdentity.of($0) }
+    }
+
+    struct TargetLeftFront: Error {}
+    /// Keys refused before they are posted; `message` is the outcome's error.
+    struct RefusedKeys: Error { let message: String }
+    static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
+    static let appOnlyChordRefused = "bad_command: system shortcut (app search, app switcher, screenshot, Dock, "
+        + "VoiceOver or a focus key) is not sent while keys go only to the shared app"
+    static let modifiedTypeRefused = "bad_command: text is not typed while cmd or control is held (it would run "
+        + "shortcuts); release them first"
+    /// Chords loginwindow handles even when posted to one process (control+cmd+q
+    /// posted to one pid locked a Mac): refused in every acting mode.
+    static let sessionChords: [Set<String>] = [
+        ["control", "cmd", "q"], ["cmd", "shift", "q"], ["cmd", "option", "shift", "q"],
+        ["cmd", "option", "escape"], ["cmd", "option", "shift", "escape"],
+    ]
+    /// System shortcuts refused where keys go only to the shared app (Private
+    /// Drive, Background), whether or not posting to a process reaches the
+    /// system: app search, the app switcher, screenshots, the Dock, VoiceOver
+    /// and the keyboard focus keys (menu bar, Dock, status menus).
+    static let appOnlyChords: [Set<String>] = [
+        ["cmd", "space"], ["cmd", "option", "space"], ["cmd", "tab"], ["cmd", "shift", "tab"],
+        ["cmd", "option", "d"], ["cmd", "f5"], ["cmd", "option", "f5"],
+        ["control", "f2"], ["control", "f3"], ["control", "f8"],
+    ] + ["3", "4", "5"].flatMap { k -> [Set<String>] in [["cmd", "shift", k], ["cmd", "shift", "control", k]] }
+    /// The chord as compared: names normalized, right-hand modifiers as left,
+    /// fn and globe dropped (only control, cmd, option, shift and the main key count).
+    static func chordKeys(_ keys: [String]) -> Set<String> {
+        Set(keys.compactMap { name in
+            let k = Keys.normalize(name) ?? name.lowercased()
+            let base = k.hasPrefix("right") && k != "right" ? String(k.dropFirst(5)) : k
+            return base == "fn" || base == "globe" ? nil : base
+        })
+    }
+    /// Why these keys down together are never sent, or nil.
+    static func refusedChord(_ keys: [String], appOnly: Bool) -> String? {
+        let set = chordKeys(keys)
+        if sessionChords.contains(set) { return sessionChordRefused }
+        return appOnly && appOnlyChords.contains(set) ? appOnlyChordRefused : nil
+    }
+    static func isSessionChord(_ keys: [String]) -> Bool { sessionChords.contains(chordKeys(keys)) }
+    /// Keys go only to the shared app: Private Drive and Background.
+    var keysStayInApp: Bool { mode == .background || (mode == .drive && targetApp != nil && restrictClicksToTarget) }
+    /// cmd or control is down, so typed text would run shortcuts.
+    var shortcutModifierHeld: Bool { !Self.chordKeys(held.keys).isDisjoint(with: ["cmd", "control"]) }
+    static let shortcutFlags = (Keys.modifierFlags["cmd"] ?? 0) | (Keys.modifierFlags["control"] ?? 0)
+    /// Private Drive: the shared app's pid once keys went to it.
+    private(set) var keyPID: pid_t?
+    static func isKey(_ e: OSEvent) -> Bool { e.kind == .keyDown || e.kind == .keyUp || e.kind == .unicode }
+    static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
+    static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
     public var frontmostWait: Double = 0.5
     /// How long `axType` polls `AXValue` after an AX write returns success, so
@@ -172,6 +233,14 @@ public final class Executor {
             return Apps.find(name)?.processIdentifier
         }
         if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
+        if let path = launchingPath {
+            // A Background `open` of an app still launching: its keys wait for
+            // it, and never go to the app used before or the one in front.
+            guard let pid = waitRunning(path) else { return nil }
+            launchingPath = nil
+            lastPID = pid
+            return pid
+        }
         if let last = lastPID { return last }
         if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
         return nil
@@ -179,15 +248,38 @@ public final class Executor {
 
     // MARK: - Execute
 
-    public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+    /// Marks the time this executor acts, so nothing it posts can approve
+    /// the confirmation pill.
+    var injected = InjectedInput.shared
+
+    /// `confirmed`: the user said yes to this line (`WireCommand.confirmed`).
+    /// Without it, typing into a password field is refused (`secure_field`).
+    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false) -> ExecOutcome {
+        injected.begin()
+        defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
         // Guide never acts: refused before planning, so nothing is posted or held.
         if mode == .guide && !cmd.isGuideSafe {
             return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
         }
+        // Lock, log out and Force Quit chords: never, whatever the mode or the
+        // path (AX, pid or HID), including keys held earlier. Where keys go only
+        // to the shared app, no system shortcut either. Text typed while cmd or
+        // control is held would be shortcuts too.
+        if mode != .dryRun && mode != .guide {
+            if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
+                return ExecOutcome(ok: false, error: why, via: "none")
+            }
+            if case .type = cmd, shortcutModifierHeld {
+                return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
+            }
+        }
         if cmd.element != nil {  // only executeElement acts on table ids
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
+        }
+        if !confirmed, mode == .background || mode == .drive, Self.goesToFocusedField(cmd), typesIntoSecureField() {
+            return Self.secureFieldRefusal
         }
         if case .open(let name) = cmd { return open(name) }
         // The picture travels with the wire command; the session calls copyPicture.
@@ -230,22 +322,75 @@ public final class Executor {
                     return out
                 }
             }
+            // Private mode: HID keys go to whatever app is in front, and focus
+            // can move between the chunks of one long `type`. Each key down
+            // and each typed chunk first checks the bound target is still the
+            // frontmost app; on a change nothing more is typed and held keys
+            // are let go. (Whole-display Drive acts on any app, as before.)
+            // Keys go to the shared app's process, not the HID stream, so a
+            // panel that takes keyboard focus while the app stays in front
+            // (Spotlight, Alfred, the emoji picker) and system shortcuts
+            // (screenshots) never get them. Clicks stay HID events.
+            var keyGuard: (() -> Bool)?
+            var keysTo: PostTarget?
+            if targetApp != nil, restrictClicksToTarget {
+                if planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }) {
+                    guard let target = keyTarget() else {
+                        releaseAll()  // keys an earlier `hold` line left down
+                        return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
+                    }
+                    // A click just before may still be bringing it forward: wait
+                    // for the first key only, never once anything was typed.
+                    guard waitFrontmost(target.pid), targetAlive(target) else {
+                        releaseAll()
+                        return ExecOutcome(ok: false, error: Self.keysOffTarget, via: "none", planned: planned, cursor: cursor)
+                    }
+                    keyGuard = { [unowned self] in self.frontmostPID() == target.pid && self.targetAlive(target) }
+                    keyPID = target.pid
+                }
+                // A release goes where its key went down.
+                keysTo = keyPID.map { .process($0) }
+            }
             let t = clock.now()
             do {
-                try postAll(planned, to: .system)
+                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
+            } catch is TargetLeftFront {
+                // Keys stop only on the pid path, so what went out went to the pid.
+                return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
+                                   postedAt: t, planned: planned, cursor: cursor)
+            } catch let refused as RefusedKeys {
+                return ExecOutcome(ok: false, error: refused.message, via: "none", planned: planned, cursor: cursor)
             } catch {
                 return ExecOutcome(ok: false, error: "\(error)", via: "hid-events", planned: planned, cursor: cursor)
             }
-            return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "hid-events", postedAt: t, planned: planned, cursor: cursor)
+            // Keys posted to the shared app's process are not HID events.
+            let via = planned.isEmpty ? "noop"
+                : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
+            return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
         }
     }
 
-    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
+    /// `beforeKey`: checked before each key down and unicode chunk; false
+    /// stops the batch (held keys are released) with `TargetLeftFront`.
+    /// `keysTo`: where key and unicode events go instead of `target`
+    /// (Private Drive: the shared app's pid).
+    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
-                try poster.post(e, to: target)
+                if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
+                // Lock, log out and Force Quit chords reach loginwindow even when
+                // posted to one process: never, in any acting mode, however the
+                // keys were held. Nor system shortcuts where keys stay in the
+                // app, nor text while cmd or control is down.
+                if e.kind == .keyDown, let key = e.key, let why = Self.refusedChord(held.keys + [key], appOnly: keysStayInApp) {
+                    throw RefusedKeys(message: why)
+                }
+                if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
+                    throw RefusedKeys(message: Self.modifiedTypeRefused)
+                }
+                try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
                 // Track only events actually posted, including partial chords and drags.
@@ -292,6 +437,7 @@ public final class Executor {
             return fail("target_changed")
         }
         lastPID = pid
+        launchingPath = nil  // a click on another app names where keys go now
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
@@ -325,6 +471,8 @@ public final class Executor {
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
+        } catch let refused as RefusedKeys {
+            return fail(refused.message)
         } catch {
             return fail("\(error)")
         }
@@ -664,9 +812,20 @@ public final class Executor {
         // The app just opened is now the one that receives pointless commands
         // (keys, typing) until a click names another.
         if mode == .background, held.isEmpty {
+            launchingPath = nil
             switch target {
             case .app(let path):
-                if let pid = runningPID(path) { lastPID = pid }
+                // NSWorkspace's list of running apps catches up on the main
+                // run loop, after the launch completes: an app that was not
+                // running can be missing from it here. Keys then went to the
+                // app in front ("open calculator and add 2 and 2" typed into
+                // Finder, public benchmark). Its keys wait for it instead.
+                if let pid = runningPID(path) {
+                    lastPID = pid
+                } else {
+                    lastPID = nil
+                    launchingPath = path
+                }
             case .link(let url, let browser):
                 // A following key must not go to the app used before the link.
                 lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
@@ -715,6 +874,22 @@ public final class Executor {
         return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
     }
 
+    /// The app a Background `open` launched that was not in the running list
+    /// yet (bundle path); nil once found, or after a click names another app.
+    public private(set) var launchingPath: String?
+    /// How long a key line waits for that app to appear. Replaceable in tests.
+    public var launchWait: TimeInterval = 2.0
+
+    /// `runningPID(path)`, asked again every 50 ms for up to `launchWait`.
+    func waitRunning(_ path: String) -> pid_t? {
+        let deadline = Date().addingTimeInterval(launchWait)
+        while true {
+            if let pid = runningPID(path) { return pid }
+            if Date() >= deadline { return nil }
+            usleep(50_000)
+        }
+    }
+
     // MARK: element commands (press #N, type #N "...", focus #N)
 
     /// Act on an element of an `ax.elements` table. Refuses an element that
@@ -728,7 +903,9 @@ public final class Executor {
     /// refuse with `ax_focus_failed` instead, so the brain checks the line
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
-                               axOnly: Bool = false) -> ExecOutcome {
+                               axOnly: Bool = false, confirmed: Bool = false) -> ExecOutcome {
+        injected.begin()
+        defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
@@ -788,6 +965,7 @@ public final class Executor {
             if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .typeElement(_, let text):
+            if !confirmed, Self.mayBeSecure(node) { return Self.secureFieldRefusal }
             if let selection {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
                 if out.ok { out.cursor = center }
@@ -801,6 +979,85 @@ public final class Executor {
         default:
             return fail("bad_command: not an element command")
         }
+    }
+
+    /// Typing, or Return or Space, into a password field without the user's
+    /// yes on that line. Nothing is posted; the brain asks and sends the line
+    /// again with `confirmed`.
+    public static let secureFieldRefusal = ExecOutcome(ok: false, error: "secure_field", via: "none",
+                                                       observed: ["detail": "the focused field is a password field or could not be read; nothing was posted"])
+
+    /// Lines that put keys into the focused field: typing, Return with any
+    /// modifiers (Cmd+Return can submit a form too), and Space with Shift at
+    /// most, pressed or held (Space presses what has focus; Cmd+Space and
+    /// Control+Space are system shortcuts, checked by the brain's gate).
+    static func goesToFocusedField(_ cmd: Command) -> Bool {
+        func name(_ key: String) -> String { Keys.normalize(key) ?? key }
+        switch cmd {
+        case .type: return true
+        case .press(let keys):
+            let names = keys.map(name)
+            return names.contains("return") || (names.contains("space") && names.allSatisfy { $0 == "space" || $0 == "shift" })
+        case .hold(let key): return ["return", "space"].contains(name(key))
+        default: return false
+        }
+    }
+
+    /// Whether those keys may land in a password field: the focused element
+    /// of the app keys go to (the target app in Background, the frontmost
+    /// app in Drive) is one or cannot be read, or the last background click
+    /// focused one. Only the role is read, never a value.
+    /// Replaceable in tests.
+    public lazy var typesIntoSecureField: () -> Bool = { [unowned self] in self.focusIsSecure() }
+
+    func focusIsSecure() -> Bool {
+        let pid: pid_t? = mode == .drive ? (targetApp.flatMap { Apps.find($0)?.processIdentifier } ?? frontmostPID())
+                                         : targetPID(at: nil)
+        let lastSecure = pid.map { p in lastFocused.map { $0.pid == p && $0.isSecure } ?? false } ?? false
+        return Self.secureOrUnread(pid: pid, lastSecure: lastSecure, read: { p in
+            SecureFieldMask.enableManualAccessibility(pid: p)  // Electron apps list their fields only then
+            return SecureFieldMask.focusedField(.app(p), Self.focusAX)
+        }, pageClean: { SecureFieldMask.checkRememberedPage($0) == .clean })
+    }
+
+    /// The capture's AX reads with the executor's longer timeout (0.2 s):
+    /// a read that times out refuses, so a slow app should get the time.
+    static let focusAX: SecureFieldMask.AXOps<AXUIElement> = {
+        var ax = SecureFieldMask.liveAX
+        ax.setTimeout = { AXUIElementSetMessagingTimeout($0, 0.2) }
+        return ax
+    }()
+
+    /// Fails closed (found in review): only a read that
+    /// finds the focus on a field that is not a password field, or nothing
+    /// focused, lets keys go without a yes. No app to read, an AX error or
+    /// timeout, a page that does not say where its focus is, or a password
+    /// field without bounds all count as a password field.
+    ///
+    /// A web page that does not say where its focus is counts as clean only
+    /// when a check of that whole page finds no password field in it (the
+    /// frame mask's own check, `SecureFieldMask.checkPage`). A review
+    /// of this rule found Space and Return on a page body asking twice per
+    /// message. A page whose content is hidden still refuses.
+    static func secureOrUnread(pid: pid_t?, lastSecure: Bool,
+                               read: (pid_t) -> SecureFieldMask.FocusedField,
+                               pageClean: (Int) -> Bool = { _ in false }) -> Bool {
+        guard let pid else { return true }
+        if lastSecure { return true }
+        switch read(pid) {
+        case .none: return false
+        case .webArea(let page): return !pageClean(page)
+        default: return true
+        }
+    }
+
+    /// The same for an element of the table (`type #N`): a password field,
+    /// or one whose role cannot be read.
+    static func mayBeSecure(_ node: AXNode) -> Bool {
+        let ax = focusAX
+        ax.setTimeout(node.element)
+        return SecureFieldMask.classify(focus: .value(node.element), role: ax.role, subrole: ax.subrole,
+                                        frame: ax.frame) != .none
     }
 
     /// `type #N`: focus the field (or click it), insert the text through AX,
@@ -847,7 +1104,7 @@ public final class Executor {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
             if frontmostPID() == pid { return true }
-            if Date() >= deadline { return false }
+            if !(Date() < deadline) { return false }  // `<` only: see #1167
             usleep(20_000)
         }
     }
@@ -867,7 +1124,10 @@ public final class Executor {
         pressedAt = nil
         switch mode {
         case .dryRun, .guide: break
-        case .drive: for e in evs { try? poster.post(e, to: .system) }
+        case .drive:
+            // Private Drive posted keys to the shared app: release them there.
+            let keys: PostTarget = keyPID.map { .process($0) } ?? .system
+            for e in evs { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
         case .background:
             if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
         }

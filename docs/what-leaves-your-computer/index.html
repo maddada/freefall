@@ -129,7 +129,11 @@
     <li><b>Telemetry.</b> There is none. Timing logs are written locally under <code>runs/</code>.</li>
     <li><b>Your API keys,</b> except to the provider they belong to. The app stores them in your login Keychain and hands them only to the local brain process it starts. They are never written to files or logs, and provider errors that echo a key back are scrubbed.</li>
     <li><b>Password field values.</b> They are never read from the accessibility tree.</li>
+    <li><b>Password manager windows.</b> The desktop apps 1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Keychain Access and the system's password windows: the part of their windows you can see is blacked out before the frame is encoded, on Mac, Windows and Linux X11. On by default. On the Mac, Settings &gt; Privacy &gt; Hide password managers turns it off; on Windows and Linux, the <code>--show-password-managers</code> flag does. Not covered: browser extension popups and web vaults (they are browser windows), and Linux Wayland, which cannot list windows.</li>
   </ul>
+
+  <h2>What stays on your Mac</h2>
+  <p>Text Freefall types for you (a search, a reply, a password or a card number after you said yes) is kept in memory for the running task only. Every file and log on your Mac keeps it as its length and a kind, such as <code>[typed 12 chars: password]</code>, never the text: the timing logs under <code>runs/</code>, the task store, the brain's log and the app's task history (a value of one or two characters is replaced in the typing step itself, not elsewhere in a line). The step list on screen shows the text until the app quits. There is no setting that keeps typed text. Your requests and the model's replies stay in those logs, readable by your user only.</p>
 
   <h2 id="local">Keep everything on your Mac</h2>
   <ol>

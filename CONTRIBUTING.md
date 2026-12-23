@@ -56,6 +56,42 @@ timeout on every job, no `continue-on-error`. A test that cannot pass on
 Windows yet is skipped by name in `tests/conftest.py` with its reason and
 issue, never the whole job.
 
+A test that runs over 2 minutes stops pytest with every thread's traceback
+(`tests/hang_guard.py`), so a hang fails its job fast instead of at the job's
+time limit. A test that needs longer says so with
+`@pytest.mark.timeout_s(seconds)`; `FREEFALL_TEST_TIMEOUT_S=0` turns the limit
+off for a debugger. Coverage (`make ci-python`) makes tests slower and CI
+runners are slower still, so mark any test that takes over 40 s under
+`make ci-python` (`--durations=40` lists them). On Windows each asyncio event loop opens
+two loopback TCP ports, which stay taken for minutes after the loop closes:
+in a test that makes many calls, share one loop (`asyncio.Runner`, as in
+`tests/test_gate_always_ask.py`) rather than an `asyncio.run` per call.
+`tests/conftest.py` also makes those ports close at once on Windows
+(`tests/loopback_pairs.py`).
+
+
+## How we review contributions
+
+Freefall can see your screen and act in your apps, and many people send
+changes, so every change goes through the same steps:
+
+- **Read by the maintainer.** Every change is reviewed by the maintainer
+  before it lands (`.github/CODEOWNERS`).
+- **Outside pull requests are ported, not merged as they are** (since 15
+  December 2026; the first 16 were merged directly). When we take a change
+  from an outside pull request, we write it into our own tree with its
+  tests, name the pull request in the commit and add its author as a
+  co-author (`Co-authored-by`), so you keep the credit.
+- **The merge gate.** `make ci` must pass: lint, every test (offline, no
+  real screen or input), and the security checks above (secret scan on the
+  full history, known-vulnerability audit of every pinned dependency,
+  license and source checks, workflow policy).
+- **The safety gate holds.** It asks before sending a
+  message or email, deleting, purchases and payments, and entering
+  credentials. No answer within 60 s means no, a client with no screen
+  answers no unless told otherwise, and Space or Return asks when Freefall
+  cannot tell what it would press. Quitting an app or closing a window or
+  tab asks even with confirmations off. Details: [SECURITY.md](SECURITY.md).
 
 ## Rules
 

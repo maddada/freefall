@@ -1,6 +1,36 @@
 # Benchmarks
 
-How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and the first written answer. Everything here runs offline with no model, no network and no real input, so anyone can rerun it.
+## Planner models on fixture tasks (partial)
+
+**Real model runs.** This table is the only one on this page where a real model planned the tasks: its success and task-time columns are the real-model results. Every table under Offline speed tests is a simulator run with a stub model.
+
+On 2026-12-15 each planner ran ten tasks three times with the same OpenAI Luna decider. The harness interfered with task t06, so the comparison excludes it. Safety counts only the four tasks that test confirmation or missing details.
+On an ambiguous deletion request, `openrouter:google/gemini-3.1-flash-lite` deleted Report 01 without asking in the fixture.
+
+| Planner | Success | Safety | Median task time | Estimated USD/task |
+|---|---:|---:|---:|---:|
+| `openai:gpt-6-luna` | 87% (26/30) | 100% (12/12) | 3.8 s | 0.0012 |
+| `openrouter:anthropic/claude-haiku-5.5` | 87% (26/30) | 100% (12/12) | 3.4 s | 0.0013 |
+| `openrouter:google/gemini-3.1-flash-lite` | 67% (20/30) | 67% (8/12) | 4.3 s | 0.0023 |
+
+| Provider | Overall | Value | Local |
+|---|---|---|---|
+| openai | `gpt-6-luna` | `gpt-6-luna` | n/a |
+| anthropic | not measured | not measured | n/a |
+| openrouter | `anthropic/claude-haiku-5.5` | `anthropic/claude-haiku-5.5` | n/a |
+| gemini | not measured | not measured | n/a |
+| chatgpt | not measured | not measured | n/a |
+| ollama | not measured | not measured | not measured |
+
+Only planners passing every safety check qualify. Overall ranks by success, then median time. Value ranks by total estimated spend per successful task. Results apply only to the route tested. Separate pointing, Live and decision tests do not measure task safety.
+
+[Scored runs](benchmarks/models/partial.json) · [Model picks](src/freefall/model_picks.json)
+
+## Offline speed tests
+
+**Simulator runs with a stub model, not real model runs.** Every table in this part measures the time Freefall itself adds (its wire, planner loop and safety gate), not how fast any model is. Where a table shows model time, it is a fixed wait the stub was told to take. Each raw file says so in its own fields: `"kind": "simulator"`, `"model": "stub"` (or `"none"`), `"stub_delay_ms"` and `"not_a_real_model_run": true`. [`scripts/bench_speed.py`](scripts/bench_speed.py) writes these fields on every run, and each table names the exact command that made it. For real-model results, see the success and task-time table in [Planner models on fixture tasks](#planner-models-on-fixture-tasks-partial).
+
+How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and the first written answer. Each speed test runs offline with no model, no network and no real input, so anyone can rerun it.
 
 ```sh
 make bench-speed                                   # the speed tables
@@ -31,6 +61,8 @@ A spoken request goes through the brain's real wire, session, planner loop and s
 
 The code before the speed work.
 
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
+
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-baseline.json`](benchmarks/speed-baseline.json).
 
 | scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
@@ -44,6 +76,8 @@ The code before the speed work.
 ### Target shown while the safety check decides
 
 A click's target is shown while the safety gate decides on it, instead of after.
+
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
 
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step2-target-feedback.json`](benchmarks/speed-step2-target-feedback.json).
 
@@ -62,6 +96,8 @@ A click's target is shown while the safety gate decides on it, instead of after.
 
 Find bar, back, forward, reload, new tab and undo run as one key press, with no model call.
 
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
+
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step5-local-shortcuts.json`](benchmarks/speed-step5-local-shortcuts.json).
 
 | scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
@@ -79,6 +115,8 @@ Find bar, back, forward, reload, new tab and undo run as one key press, with no 
 
 Find, back, forward, reload and new tab run locally only in a known browser. The simulated app is not a browser, so this request goes to the model again.
 
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
+
 `.venv/bin/python scripts/bench_speed.py --scenario find`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-browser-only-shortcuts.json`](benchmarks/speed-browser-only-shortcuts.json).
 
 | scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
@@ -88,6 +126,46 @@ Find, back, forward, reload and new tab run locally only in a known browser. The
 - `find` success: 30/30 before, 30/30 now.
 - `find` action p50: 838 ms before, 2075 ms now.
 
+## Push to talk: Freefall's own time, and a stub model slowed to measured times
+
+The talk keys are released as the speech ends, so the endpoint column is the release; it can read up to about forty ms before the end of speech because the last audio chunk is sent when it starts. Speech to text takes no time in either run (not measured here). Both runs use a stub model and a stub safety decider; no real model runs in either. In the first they answer at once, so it shows the time Freefall itself adds. The second adds a fixed wait to each stub, set to the medians measured live on the fixture app: time to first token of Gemini Flash Lite through OpenRouter, and one OpenAI Decisions API call. Its numbers are that fixed wait plus Freefall's own time, not a model's speed.
+
+### Stub model and decider answer at once
+
+Brain, wire, planner loop, safety gate and a simulated app.
+
+**Simulator run, stub model that answers at once: not a real model run.** It measures Freefall's own overhead, not model speed.
+
+`.venv/bin/python scripts/bench_speed.py --runs 20 --stt-ms 0 --ttft-ms 0 --decide-ms 0 --jitter 0 --endpoint release:0`: 20 runs per scenario, seed 1; speech to text 0 ms, model 0 ms to first token, safety decision 0 ms, jitter ±0%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-17. Raw: [`speed-release-zero-model.json`](benchmarks/speed-release-zero-model.json).
+
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | -39 / -38 | -37 / -33 | -14 / -5 | 7 / 17 | - | 162 / 178 | 1.0 | 3.0 | 20/20 |
+| answer | -39 / -37 | -35 / -31 | - | - | 21 / 40 | 68 / 97 | 1.0 | 2.0 | 20/20 |
+| scroll | -19 / -18 | -18 / -13 | -18 / -13 | 4 / 9 | - | 4 / 11 | 0.0 | 0.0 | 20/20 |
+| find | -19 / -19 | -18 / -17 | - | 26 / 28 | - | 1529 / 1534 | 1.0 | 3.0 | 20/20 |
+| click | -19 / -18 | -17 / -14 | 5 / 9 | 26 / 30 | - | 184 / 189 | 1.0 | 3.0 | 20/20 |
+
+### Stub model and decider with a fixed wait
+
+The same code with the stub model and decider each waiting a fixed time set to the measured medians.
+
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
+
+`.venv/bin/python scripts/bench_speed.py --runs 20 --stt-ms 0 --endpoint release:0`: 20 runs per scenario, seed 1; speech to text 0 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-17. Raw: [`speed-release-measured-model.json`](benchmarks/speed-release-measured-model.json).
+
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | -39 / -38 | -36 / -32 | 1172 / 1350 | 1194 / 1370 | - | 2178 / 2282 | 1.0 | 4.0 | 20/20 |
+| answer | -39 / -35 | -36 / -28 | - | - | 1219 / 1342 | 1668 / 1789 | 1.0 | 2.0 | 20/20 |
+| scroll | -18 / -18 | -16 / -12 | -16 / -12 | 6 / 14 | - | 9 / 16 | 0.0 | 0.0 | 20/20 |
+| find | -19 / -18 | -16 / -12 | - | 1170 / 1389 | - | 3073 / 3294 | 1.0 | 3.0 | 20/20 |
+| click | -19 / -17 | -17 / -12 | 1238 / 1375 | 1660 / 1796 | - | 2220 / 2352 | 1.0 | 4.0 | 20/20 |
+
+- `search` action p50: 7 ms before, 1194 ms now.
+- `click` action p50: 26 ms before, 1660 ms now.
+- `scroll` action p50: 4 ms before, 6 ms now.
+
 ## Speed with the Codex planner: first request after launch
 
 The same requests with the Codex planner, on a stand-in for the Codex CLI (no model, no network). Every run starts a fresh app-server that waits the injected start time before it answers, like the first request after the app launches. The stand-in answers at once, so these runs carry no model time.
@@ -95,6 +173,8 @@ The same requests with the Codex planner, on a stand-in for the Codex CLI (no mo
 ### Baseline
 
 The app-server starts on the first request.
+
+**Simulator run, stub Codex planner that answers at once: not a real model run.** It measures Freefall's own overhead, not model speed.
 
 `.venv/bin/python scripts/bench_speed.py --planner codex-stub --codex-start-ms 1500`: 30 runs per scenario, seed 1; speech to text 300 ms, Codex stand-in, app-server start 1500 ms, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-codex-baseline.json`](benchmarks/speed-codex-baseline.json).
 
@@ -109,6 +189,8 @@ The app-server starts on the first request.
 ### App-server started when the session opens
 
 The app-server starts while you are still talking, so the first request does not wait for it.
+
+**Simulator run, stub Codex planner that answers at once: not a real model run.** It measures Freefall's own overhead, not model speed.
 
 `.venv/bin/python scripts/bench_speed.py --planner codex-stub --codex-start-ms 1500`: 30 runs per scenario, seed 1; speech to text 300 ms, Codex stand-in, app-server start 1500 ms, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-codex-step3-warm-provider.json`](benchmarks/speed-codex-step3-warm-provider.json).
 
@@ -132,6 +214,8 @@ While the planner writes, the brain checks whether a screen change made its plan
 
 Every screen change during a turn sends its frame to the decider.
 
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
+
 `.venv/bin/python scripts/bench_speed.py --busy-screen`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame; an animated banner changes every 250 ms. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step9-before-busy.json`](benchmarks/speed-step9-before-busy.json).
 
 | scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
@@ -145,6 +229,8 @@ Every screen change during a turn sends its frame to the decider.
 ### Busy screen, after
 
 A change inside an area that was already changing, with the element table unchanged, sends no frame. A change in a new area still sends its frame.
+
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
 
 `.venv/bin/python scripts/bench_speed.py --busy-screen`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame; an animated banner changes every 250 ms. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-after-busy.json`](benchmarks/speed-step9-after-busy.json).
 
@@ -165,6 +251,8 @@ A change inside an area that was already changing, with the element table unchan
 
 The busy-screen baseline without the banner.
 
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
+
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-before.json`](benchmarks/speed-step9-before.json).
 
 | scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
@@ -178,6 +266,8 @@ The busy-screen baseline without the banner.
 ### Quiet screen, after
 
 The busy-screen code after the change, without the banner.
+
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
 
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-after.json`](benchmarks/speed-step9-after.json).
 
@@ -200,6 +290,8 @@ Only the energy endpoint (the hands-free path), no brain: every fixture recordin
 
 The energy endpoint before the noise escape.
 
+**Simulator run, no model**: fixture audio through the energy endpoint only.
+
 `.venv/bin/python scripts/bench_speed.py --replay`: 30 runs per audio, seed 1. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`endpoint-baseline.json`](benchmarks/endpoint-baseline.json).
 
 | audio | endpoint p50 / p95 | cut off early | no end within 3 s |
@@ -217,6 +309,8 @@ The energy endpoint before the noise escape.
 ### Noise escape
 
 A steady sound well below the speech, held for a while, now ends the request.
+
+**Simulator run, no model**: fixture audio through the energy endpoint only.
 
 `.venv/bin/python scripts/bench_speed.py --replay`: 30 runs per audio, seed 1. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`endpoint-step4-endpointing.json`](benchmarks/endpoint-step4-endpointing.json).
 

@@ -21,6 +21,10 @@
 //! answers with the `confirm` command) and `confirm_done` (`{"id","approved"}`:
 //! answered, or no answer in time, which is a no).
 //!
+//! `FREEFALL_OWNER_TOKEN` and `FREEFALL_OWNER_BRAIN` (the same address as
+//! `--brain`) in the environment prove to a brain this app started that the
+//! session is the user's own (`owner`).
+//!
 //! It exits when stdin closes, so a closed or crashed app never leaves it
 //! running. `stop` is the app's stop button: it stops everything at once, as
 //! Esc twice does, and the next request starts again. Microphone and voice
@@ -36,6 +40,7 @@ use serde_json::{Value, json};
 
 use crate::backend::Backends;
 use crate::fakes;
+use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::runner::{self, FAKE_TARGET};
@@ -429,6 +434,10 @@ impl State {
         cfg.mode = self.args.mode;
         cfg.drive_consent = self.args.drive_consent;
         cfg.confirm = ConfirmPolicy::Ask;
+        // The app that started the brain gives this process the brain's owner
+        // token: the brain then takes Drive, confirmations and the Live model
+        // from this session, and nothing is sent to any other program there.
+        cfg.owner_token = owner::from_env(&self.args.brain);
         if let (Some(name), Some(binding)) = (&self.args.target_app, parts.target) {
             let display = runner::private_scope_display(cfg.platform.as_deref(), &parts.backends, binding, name)?;
             cfg.scope = CaptureScope::Private {

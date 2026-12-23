@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import dataclasses
 import hashlib
 import os
 import re
@@ -75,9 +76,60 @@ def test_overlapping_speech_installs_keep_each_download_intact(files):
 def test_a_wrong_or_failed_download_never_looks_installed(files):
     with pytest.raises(local_speech.LocalSpeechError, match="not the expected"):
         local_speech.install(SPEC, http=web({**files, "a.onnx": b"x" * 5000}))
-    with pytest.raises(local_speech.LocalSpeechError, match="Download failed"):
+    with pytest.raises(local_speech.LocalSpeechError, match="no longer"):
         local_speech.install(SPEC, http=web({"a.onnx": files["a.onnx"]}))
+    down = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(503)))
+    with pytest.raises(local_speech.LocalSpeechError, match="Download failed.*Check your connection"):
+        local_speech.install(SPEC, http=down)
     assert not local_speech.installed(SPEC) and not list(local_speech.model_dir(SPEC).glob("*.part"))
+
+
+def by_revision(served, seen):
+    """Hugging Face by revision: served maps a revision to its files."""
+
+    def handler(request):
+        rev, name = request.url.path.split("/resolve/", 1)[1].split("/", 1)
+        seen.append(rev)
+        data = served.get(rev, {})
+        key = name.rsplit("/", 1)[-1]
+        return httpx.Response(200, content=data[key]) if key in data else httpx.Response(404)
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def with_older(monkeypatch, *older):
+    model = local_speech.MODELS[SPEC]
+    monkeypatch.setitem(local_speech.MODELS, SPEC, dataclasses.replace(model, older=older))
+
+
+def test_a_revision_gone_upstream_falls_back_to_an_older_one_with_the_same_files(files, monkeypatch):
+    # Upstream rewrote its history: the pinned revision answers 404, and an
+    # older revision still serves the very same bytes (the hashes decide).
+    with_older(monkeypatch, "old1", "old2")
+    seen = []
+    served = {"old1": {"vocab.txt": files["vocab.txt"], "a.onnx": b"x" * 5000}, "old2": files}
+    local_speech.install(SPEC, http=by_revision(served, seen))
+    assert local_speech.installed(SPEC)
+    assert (local_speech.model_dir(SPEC) / "a.onnx").read_bytes() == files["a.onnx"]
+    assert seen == ["abc123", "old1", "old2", "abc123", "old1"]
+
+
+def test_files_gone_upstream_say_so_instead_of_blaming_the_connection(files, monkeypatch):
+    with_older(monkeypatch, "old1")
+    with pytest.raises(local_speech.LocalSpeechError) as err:
+        local_speech.install(SPEC, http=by_revision({}, []))
+    message = str(err.value)
+    assert "no longer" in message and "another speech model" in message
+    assert "connection" not in message
+    assert not local_speech.installed(SPEC) and not list(local_speech.model_dir(SPEC).glob("*.part"))
+
+
+def test_no_model_is_pinned_to_a_revision_upstream_removed():
+    # 0.3.0's Parakeet and Canary pins answer 404 since upstream rewrote both
+    # repos (public issues: Parakeet v3 and Canary downloads fail).
+    gone = {"36f28a2de19134f6ff12d6fe9da639041b92ae7f", "a9b578f6113a23995e1e75224ead44db1582e74b"}
+    for m in local_speech.MODELS.values():
+        assert not gone & {m.revision, *m.older}
 
 
 def test_install_reuses_a_verified_copy(files, tmp_path):
@@ -200,7 +252,8 @@ def test_local_speech_needs_no_key():
 
 def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
     for spec, m in local_speech.MODELS.items():
-        assert len(m.revision) == 40 and all(len(sha) == 64 and size > 0 for _, size, sha in m.files.values())
+        assert all(len(r) == 40 for r in (m.revision, *m.older))
+        assert all(len(sha) == 64 and size > 0 for _, size, sha in m.files.values())
         assert make_stt(spec, Config()).name == spec
     assert len({m.folder for m in local_speech.MODELS.values()}) == len(local_speech.MODELS)
 

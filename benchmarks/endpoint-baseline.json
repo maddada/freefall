@@ -1,4 +1,9 @@
 {
+ "kind": "simulator",
+ "not_a_real_model_run": true,
+ "model": "none",
+ "stub_delay_ms": null,
+ "measures": "the energy endpoint on fixture audio only: no brain, no model",
  "args": {
   "runs": 30,
   "scenario": "all",

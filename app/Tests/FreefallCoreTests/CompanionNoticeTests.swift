@@ -16,7 +16,7 @@ import Testing
 
     @Test func everyErrorSaysWhatHappenedInFortyCharacters() {
         let long = String(repeating: "detail ", count: 30)
-        for code in ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "audio", "audio_busy",
+        for code in ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock", "audio", "audio_busy",
                      "audio_empty", "capture_start", "task", "error", "something_new"] {
             let n = CompanionNotice.error(code: code, message: long)
             #expect(n.short.count <= CompanionNotice.limit, "\(code): \(n.short)")
@@ -29,9 +29,35 @@ import Testing
         #expect(CompanionNotice.error(code: "task", message: quota).short == "The model is busy or out of quota")
         let key = "Task failed: ProviderError: HTTP 401 from api.example.com: invalid api key provided [redacted]"
         let n = CompanionNotice.error(code: "task", message: key)
-        #expect(n.short == "The model refused the key" && n.full == key)
+        #expect(n.short == "The model refused the key" && n.full == key + ". Re-enter the key in Settings > Models.")
         let slow = "Task failed: ProviderError: the Codex turn took longer than 120 s, so it was stopped by Freefall"
         #expect(CompanionNotice.error(code: "task", message: slow).short == "The model took too long")
+    }
+
+    @Test func aRetypeStopSaysSoAndTheCardKeepsTheReason() {
+        let retype = "Stopped: the same text was typed in 2 turns in a row without finishing the task, so it was not typed a third time (the field may now hold it twice). Check the field."
+        let n = CompanionNotice.error(code: "stuck", message: retype)
+        #expect(n.short == "Typed the same text again, so I stopped" && n.short.count <= CompanionNotice.limit)
+        #expect(n.full == retype)
+        let other = "Stopped: the same actions kept repeating without progress"
+        #expect(CompanionNotice.error(code: "stuck", message: other).short == "Stuck on the same step, so I stopped")
+    }
+
+    /// A model failure says what to do next.
+    @Test func aModelFailureSaysWhatToDoNext() {
+        let quota = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached"
+        #expect(CompanionNotice.error(code: "task", message: quota).full == quota + ". Wait a minute or pick another model.")
+        let net = "Task failed: ConnectError: could not connect to api.example.com"
+        #expect(CompanionNotice.error(code: "task", message: net).full.hasSuffix("Check your connection or proxy, then try again."))
+        // The brain already leads with the step: not said twice.
+        let brain = "Model call failed (gemini): Wait a minute or pick another model. (the model call failed after one retry: HTTP 429)"
+        #expect(CompanionNotice.error(code: "task", message: brain).full == brain)
+        // A short message gets the step too.
+        #expect(CompanionNotice.error(code: "task", message: "HTTP 401").full == "HTTP 401. Re-enter the key in Settings > Models.")
+        // Errors that are not about the model keep their words.
+        let stopped = "Task exceeded its time limit"
+        #expect(CompanionNotice.error(code: "timeout", message: stopped).full == stopped)
+        #expect(CompanionNotice.error(code: "task", message: "Blocked for safety").full == "Blocked for safety")
     }
 
     @Test func aShortErrorIsShownAsItIs() {
@@ -46,6 +72,20 @@ import Testing
         let g = CompanionNotice.gaveUp(reason: "Could not connect to the server.", tries: 5)
         #expect(g.short == "Can't reach the brain" && g.full.contains("after 5 tries") && g.full.contains("Settings > Brain"))
         #expect(CompanionNotice.reconnected.short == "Back online")
+    }
+
+    /// #1237: the label says which setting keeps Live off, whole, for every model.
+    @Test func liveRefusedFitsTheLabelForEveryCause() {
+        for model in LocalSpeechModel.all.map(Optional.some) + [nil] {
+            for whisperServer in [true, false] {
+                let n = CompanionNotice.liveRefused(model: model, whisperServer: whisperServer)
+                #expect(n.short.hasSuffix(": Live is off"), "\(n.short)")  // not cut
+                #expect(n.short.count <= CompanionNotice.limit)
+                // The bubble shows 4 lines and the card 6: what to do comes first, and it stays short.
+                #expect(n.full.hasPrefix("To use Live, ") && n.full.count <= 200, "\(n.full.count): \(n.full)")
+                if let model { #expect(n.short.hasPrefix(model.name) && n.full.contains("choose Cloud")) }
+            }
+        }
     }
 
     @Test func retriesBackOffThenStop() {

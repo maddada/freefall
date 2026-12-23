@@ -36,6 +36,12 @@ pub fn nfkc_has_url_delimiter(c: char) -> bool {
     in_ranges(crate::pyclass::NFKC_URL_DELIMS, c)
 }
 
+/// `unicodedata.category(c) == "Cf"`: a format character (zero-width
+/// space and joiners, soft hyphen, direction marks).
+pub fn is_format_char(c: char) -> bool {
+    in_ranges(crate::pyclass::FORMAT_RANGES, c)
+}
+
 /// `s.isprintable()` (true for the empty string).
 pub fn is_printable(s: &str) -> bool {
     s.chars().all(is_printable_char)

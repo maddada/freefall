@@ -47,7 +47,14 @@ NO_RUNTIME = (
 
 
 class LocalSpeechError(RuntimeError):
-    """The local model cannot run. The message is for the user."""
+    """The local model cannot run. The message is for the user.
+
+    `detail`: the whole reason, for brain.log, when the message is the short
+    line push to talk shows (the app's overlay fits 40 characters)."""
+
+    def __init__(self, message: str, detail: str | None = None):
+        super().__init__(message)
+        self.detail = detail or message
 
 
 @dataclass(frozen=True)
@@ -59,13 +66,19 @@ class LocalModel:
     kind: str  # onnx-asr's model type
     variant: str  # the file name suffix onnx-asr looks for
     languages: tuple[str, ...] = ()  # must be told the language, one of these; () detects it
+    # Older revisions that also serve some of these exact files, tried in order
+    # when `revision` answers 404 or other bytes: upstream repos rewrite their
+    # history, and the hashes, not the revision, decide what is installed.
+    older: tuple[str, ...] = ()
 
 
 MODELS = {
+    # 0.3.0 pinned 36f28a2, which upstream removed on 17 Dec 2026. 676e7df
+    # serves the same four files byte for byte.
     "parakeet:v3": LocalModel(
         "parakeet-tdt-0.6b-v3-int8",
         "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        "676e7dfc730a954fba4463b3c03611ab513fa273",
         {
             "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
             "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
@@ -82,25 +95,31 @@ MODELS = {
         },
         "nemo-conformer-tdt",
         "int8",
+        older=(
+            "52f237ef8ceb35228717b31a9f689eec2b5d704b",  # config.json and vocab.txt
+            "30888a17aa193ffcca9f8c9348bc03cee370bcc5",  # vocab.txt and both weights
+        ),
     ),
     # The int8 encoder invents text on CPUs without VNNI (Intel Macs), so this
-    # pairs the full-precision encoder with the int8 decoder.
+    # pairs the full-precision encoder with the int8 decoder. 0.3.0 pinned
+    # a9b578f, which upstream removed; no revision left serves its weights, so
+    # these are a5a8427's re-exported weights (checked by transcribing).
     "canary:180m-flash": LocalModel(
         "canary-180m-flash-mix",
         "istupakov/canary-180m-flash-onnx",
-        "a9b578f6113a23995e1e75224ead44db1582e74b",
+        "a5a8427ca53ed2a2f3e7ef61b7bb5fe9c77b50cb",
         {
             "config.json": ("config.json", 193, "9aaa81c1b2c812b338e9ad4fbe008ce5e8f0dea54adcf7730b5409af0e494734"),
             "vocab.txt": ("vocab.txt", 53555, "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77"),
             "decoder-model.mix.onnx": (
                 "decoder-model.int8.onnx",
-                85218444,
-                "e606b2a5560c1d6f2438c81bca47788ba2a23fa084d2175bb3671d164dc80a2a",
+                85230868,
+                "ee46ef52e0c998483814808e6fac5e7bb004e1356aadd478b237fb15798fc5bd",
             ),
             "encoder-model.mix.onnx": (
                 "encoder-model.onnx",
-                497039619,
-                "412ba7a5e2c8c4b925ac3a3d7c2447e631c4d19c7908311a0709c3db36eb051f",
+                497185209,
+                "26bb3b5d51019dc52ab2896204e39544b1df38612c36a9f653db44380fa37bff",
             ),
         },
         "nemo-conformer-aed",
@@ -213,6 +232,15 @@ def problem(spec: str) -> str | None:
     return None
 
 
+def downloaded(exclude: str = "") -> str | None:
+    """A speech model on this computer that can run now, other than `exclude`:
+    push to talk's fallback when the configured speech-to-text cannot work."""
+    for spec in MODELS:
+        if spec != exclude and problem(spec) is None:
+            return spec
+    return None
+
+
 def installed(spec: str) -> bool:
     """Sizes only: the hashes were checked when the files were written."""
     folder = model_dir(spec)
@@ -270,18 +298,29 @@ def install(
                         yield chunk
 
             sources = [target, *(d / model.folder / remote for d in (other_copies() if copies is None else copies))]
+            gone = 0
+            revisions = (model.revision, *model.older)
             try:
                 ok = any(p.is_file() and p.stat().st_size == size and save(read(p)) for p in sources)
-                if not ok:
+                for revision in () if ok else revisions:
                     with client.stream(
-                        "GET", f"https://huggingface.co/{model.repo}/resolve/{model.revision}/{remote}"
+                        "GET", f"https://huggingface.co/{model.repo}/resolve/{revision}/{remote}"
                     ) as resp:
+                        if resp.status_code == 404:
+                            gone += 1
+                            continue
                         resp.raise_for_status()
-                        ok = save(resp.iter_bytes(CHUNK))
+                        if ok := save(resp.iter_bytes(CHUNK)):
+                            break
             except httpx.HTTPError as exc:
                 raise LocalSpeechError(
                     f"Download failed ({type(exc).__name__}). Check your connection and try again."
                 ) from exc
+            if not ok and gone == len(revisions):
+                raise LocalSpeechError(
+                    f"The file {name} of {spec} is no longer where this version of Freefall downloads it from "
+                    "(the model's publisher moved it). Update Freefall, or pick another speech model."
+                )
             if not ok:
                 raise LocalSpeechError(f"The downloaded file {name} is not the expected one. Try again.")
             done += size

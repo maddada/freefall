@@ -145,7 +145,7 @@ def test_the_brain_reads_the_return_keys_of_its_own_os():
 @pytest.mark.parametrize("delay_s", [0.01, 0.02, 0.03])
 @pytest.mark.parametrize(("host", "keycode"), [(h, k) for h, keys in RETURN_KEYS.items() for k in keys])
 def test_a_late_return_after_the_prompt_does_not_cut_the_approved_line(host, keycode, delay_s, clock, monkeypatch):
-    # code-keeper's probe: with the raw monitor count this typed 20 or 40
+    # The reviewer's probe: with the raw monitor count this typed 20 or 40
     # of 45 characters and stopped with "typing interrupted by user input".
     # The brain reads the late key as `host` does, so a Windows Return is
     # checked on every runner; "windows" also ticks the clock in 15.6 ms
@@ -343,7 +343,7 @@ def test_a_release_all_line_still_lets_go_where_the_pointer_is():
 
 
 def test_takeover_while_the_gate_decides_skips_the_typing_line():
-    # From dev #202 (Platform): the user takes over while the safety gate is
+    # The user takes over while the safety gate is
     # still judging a `type` line. Fake input and a fake decider only;
     # nothing reaches the OS.
     class TakeoverDuringRisk(FakeDecider):

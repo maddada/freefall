@@ -1,6 +1,6 @@
 [package]
 name = "freefall-lines"
-description = "Freefall brain command lines in Rust: the line grammar, key names and draw lines, line for line with the Python parser"
+description = "Freefall brain command lines in Rust: the line grammar, key names, draw lines, element tables and input event plans, line for line with the Python brain"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,4 +12,5 @@ freefall-pycompat.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+# The fixture's floats must parse to the exact doubles Python wrote.
+serde_json = { workspace = true, features = ["float_roundtrip"] }

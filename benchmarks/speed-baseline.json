@@ -1,4 +1,12 @@
 {
+ "kind": "simulator",
+ "not_a_real_model_run": true,
+ "model": "stub",
+ "planner": "fake:scripted",
+ "stub_delay_ms": 1200.0,
+ "stub_decider_ms": 400.0,
+ "stub_stt_ms": 300.0,
+ "measures": "Freefall's own overhead with stand-in speech to text, model and safety decider at the stated delays, not the speed of any model",
  "args": {
   "runs": 30,
   "scenario": "all",
